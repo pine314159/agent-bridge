@@ -4,6 +4,7 @@ import { readFileSync, unlinkSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DaemonClient } from "../daemon-client";
+import { stableHash } from "../instance-context";
 
 /**
  * E2E tests: daemon lifecycle + client reconnect
@@ -17,7 +18,12 @@ const TEST_CONTROL_PORT = 14502;
 const TEST_APP_PORT = 14500;
 const TEST_PROXY_PORT = 14501;
 const TEST_STATE_DIR = `/tmp/agentbridge-e2e-test-${TEST_CONTROL_PORT}`;
-const TEST_PID_FILE = join(TEST_STATE_DIR, "daemon.pid");
+const TEST_WORKSPACE_KEY = `/tmp/agentbridge-e2e-workspace-${TEST_CONTROL_PORT}`;
+const TEST_SLOT = "default";
+const TEST_WORKSPACE_HASH = stableHash(TEST_WORKSPACE_KEY);
+const TEST_INSTANCE_KEY = stableHash(`${TEST_WORKSPACE_KEY}::${TEST_SLOT}`);
+const TEST_INSTANCE_DIR = join(TEST_STATE_DIR, "instances", TEST_WORKSPACE_HASH, TEST_SLOT);
+const TEST_PID_FILE = join(TEST_INSTANCE_DIR, "daemon.pid");
 const HEALTH_URL = `http://127.0.0.1:${TEST_CONTROL_PORT}/healthz`;
 const WS_URL = `ws://127.0.0.1:${TEST_CONTROL_PORT}/ws`;
 const DAEMON_PATH = fileURLToPath(new URL("../daemon.ts", import.meta.url));
@@ -31,6 +37,10 @@ function launchDaemon(): ChildProcess {
       ...process.env,
       AGENTBRIDGE_CONTROL_PORT: String(TEST_CONTROL_PORT),
       AGENTBRIDGE_STATE_DIR: TEST_STATE_DIR,
+      AGENTBRIDGE_SLOT: TEST_SLOT,
+      AGENTBRIDGE_WORKSPACE_KEY: TEST_WORKSPACE_KEY,
+      AGENTBRIDGE_WORKSPACE_HASH: TEST_WORKSPACE_HASH,
+      AGENTBRIDGE_INSTANCE_KEY: TEST_INSTANCE_KEY,
       CODEX_WS_PORT: String(TEST_APP_PORT),
       CODEX_PROXY_PORT: String(TEST_PROXY_PORT),
       AGENTBRIDGE_IDLE_SHUTDOWN_MS: "60000", // don't auto-shutdown during tests

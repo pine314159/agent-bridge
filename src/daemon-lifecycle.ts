@@ -1,16 +1,36 @@
 import { spawn, execFileSync } from "node:child_process";
 import { existsSync, readFileSync, unlinkSync, writeFileSync, openSync, closeSync, constants } from "node:fs";
+import { platform } from "node:os";
 import { fileURLToPath } from "node:url";
 import { StateDirResolver } from "./state-dir";
 
-// When bundled into a Claude Code plugin, the frontend runs from the plugin
-// cache directory and must launch the sibling daemon bundle from there.
-const DAEMON_ENTRY = process.env.AGENTBRIDGE_DAEMON_ENTRY ?? "./daemon.ts";
-const DAEMON_PATH = fileURLToPath(new URL(DAEMON_ENTRY, import.meta.url));
+// Source runs next to daemon.ts; plugin bundles run next to daemon.js; CLI
+// bundles run from dist/ and must launch the packaged plugin daemon bundle.
+const DAEMON_PATH = resolveDaemonPath();
+
+function resolveDaemonPath(): string {
+  if (process.env.AGENTBRIDGE_DAEMON_ENTRY) {
+    return fileURLToPath(new URL(process.env.AGENTBRIDGE_DAEMON_ENTRY, import.meta.url));
+  }
+
+  for (const candidate of [
+    "./daemon.ts",
+    "./daemon.js",
+    "../plugins/agentbridge/server/daemon.js",
+  ]) {
+    const path = fileURLToPath(new URL(candidate, import.meta.url));
+    if (existsSync(path)) {
+      return path;
+    }
+  }
+
+  return fileURLToPath(new URL("./daemon.ts", import.meta.url));
+}
 
 export interface DaemonLifecycleOptions {
   stateDir: StateDirResolver;
   controlPort: number;
+  daemonEnv?: NodeJS.ProcessEnv;
   log: (msg: string) => void;
 }
 
@@ -21,11 +41,13 @@ export interface DaemonLifecycleOptions {
 export class DaemonLifecycle {
   private readonly stateDir: StateDirResolver;
   private readonly controlPort: number;
+  private readonly daemonEnv?: NodeJS.ProcessEnv;
   private readonly log: (msg: string) => void;
 
   constructor(opts: DaemonLifecycleOptions) {
     this.stateDir = opts.stateDir;
     this.controlPort = opts.controlPort;
+    this.daemonEnv = opts.daemonEnv;
     this.log = opts.log;
   }
 
@@ -124,7 +146,7 @@ export class DaemonLifecycle {
   }
 
   /** Read daemon status from status.json. */
-  readStatus(): { proxyUrl?: string; controlPort?: number; pid?: number } | null {
+  readStatus(): { proxyUrl?: string; controlPort?: number; pid?: number; slot?: string; instanceKey?: string } | null {
     try {
       const raw = readFileSync(this.stateDir.statusFile, "utf-8");
       return JSON.parse(raw);
@@ -198,8 +220,9 @@ export class DaemonLifecycle {
       cwd: process.cwd(),
       env: {
         ...process.env,
+        ...this.daemonEnv,
         AGENTBRIDGE_CONTROL_PORT: String(this.controlPort),
-        AGENTBRIDGE_STATE_DIR: this.stateDir.dir,
+        AGENTBRIDGE_STATE_DIR: this.stateDir.rootDir,
       },
       detached: true,
       stdio: "ignore",
@@ -325,13 +348,8 @@ export class DaemonLifecycle {
     // Always verify via process command line — status.json/pid files can be
     // stale and matching PIDs only proves two local files agree, not that
     // the live process is actually AgentBridge.
-    try {
-      const cmd = execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf-8" }).trim();
-      return cmd.includes("daemon") && (cmd.includes("agentbridge") || cmd.includes("agent_bridge"));
-    } catch {
-      // ps failed — process may have exited between our check and the ps call
-      return false;
-    }
+    const cmd = getProcessCommand(pid);
+    return cmd.includes("daemon") && (cmd.includes("agentbridge") || cmd.includes("agent_bridge") || cmd.includes("agent-bridge"));
   }
 
   /** Clean up all state files. */
@@ -351,4 +369,17 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-export { isProcessAlive };
+function getProcessCommand(pid: number): string {
+  try {
+    if (platform() === "win32") {
+      const script = `(Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}").CommandLine`;
+      return execFileSync("powershell.exe", ["-NoProfile", "-Command", script], { encoding: "utf-8" }).trim();
+    }
+    return execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf-8" }).trim();
+  } catch {
+    // Process may have exited between process.kill(pid, 0) and command lookup.
+    return "";
+  }
+}
+
+export { getProcessCommand, isProcessAlive };

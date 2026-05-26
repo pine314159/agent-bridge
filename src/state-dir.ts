@@ -2,6 +2,11 @@ import { mkdirSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { homedir, platform } from "node:os";
 
+export interface StateDirInstanceScope {
+  workspaceHash: string;
+  slot: string;
+}
+
 /**
  * Resolves the shared runtime state directory for AgentBridge.
  *
@@ -13,17 +18,28 @@ import { homedir, platform } from "node:os";
  * It is NOT for project-level config (that lives in .agentbridge/).
  */
 export class StateDirResolver {
+  readonly rootDir: string;
+  readonly workspaceHash?: string;
+  readonly slot?: string;
   private readonly stateDir: string;
 
-  constructor(envOverride?: string) {
+  constructor(envOverride?: string, instanceScope?: StateDirInstanceScope) {
     const override = envOverride ?? process.env.AGENTBRIDGE_STATE_DIR;
     if (override) {
-      this.stateDir = override;
+      this.rootDir = override;
     } else if (platform() === "darwin") {
-      this.stateDir = join(homedir(), "Library", "Application Support", "AgentBridge");
+      this.rootDir = join(homedir(), "Library", "Application Support", "AgentBridge");
     } else {
       const xdgState = process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
-      this.stateDir = join(xdgState, "agentbridge");
+      this.rootDir = join(xdgState, "agentbridge");
+    }
+
+    this.workspaceHash = instanceScope?.workspaceHash;
+    this.slot = instanceScope?.slot;
+    if (instanceScope) {
+      this.stateDir = join(this.rootDir, "instances", instanceScope.workspaceHash, instanceScope.slot);
+    } else {
+      this.stateDir = this.rootDir;
     }
   }
 

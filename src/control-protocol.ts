@@ -1,6 +1,9 @@
 import type { BridgeMessage } from "./types";
 
 export interface DaemonStatus {
+  slot: string;
+  workspaceKey: string;
+  instanceKey: string;
   bridgeReady: boolean;
   tuiConnected: boolean;
   threadId: string | null;

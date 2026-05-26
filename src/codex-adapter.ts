@@ -30,6 +30,10 @@ import {
   type TurnStartParams,
 } from "./app-server-protocol";
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 interface TuiSocketData {
   connId: number;
 }
@@ -1218,6 +1222,10 @@ export class CodexAdapter extends EventEmitter {
   }
 
   private patchResponse(parsed: AppServerNotification | AppServerResponse | Record<string, unknown>, raw: string): string {
+    if (this.patchMissingThreadSessionId(parsed)) {
+      return JSON.stringify(parsed);
+    }
+
     if (isAppServerResponseMessage(parsed) && parsed.error && parsed.id !== undefined) {
       const errMsg: string = parsed.error.message ?? "";
       if (errMsg.includes("rate limits") || errMsg.includes("rateLimits")) {
@@ -1241,6 +1249,34 @@ export class CodexAdapter extends EventEmitter {
       // WS on each TUI `initialize` request, giving it a fresh connection scope.
     }
     return raw;
+  }
+
+  private patchMissingThreadSessionId(parsed: AppServerNotification | AppServerResponse | Record<string, unknown>): boolean {
+    if (!isAppServerResponseMessage(parsed) || parsed.error || !isRecord(parsed.result)) {
+      return false;
+    }
+
+    const hasResultSessionId = typeof parsed.result.sessionId === "string" && parsed.result.sessionId.length > 0;
+    const thread = parsed.result.thread;
+    const hasThreadSessionId = isRecord(thread)
+      && typeof thread.sessionId === "string"
+      && thread.sessionId.length > 0;
+    if (hasResultSessionId && hasThreadSessionId) {
+      return false;
+    }
+
+    if (!isRecord(thread) || typeof thread.id !== "string" || thread.id.length === 0) {
+      return false;
+    }
+
+    if (!hasResultSessionId) {
+      parsed.result.sessionId = thread.id;
+    }
+    if (!hasThreadSessionId) {
+      thread.sessionId = thread.id;
+    }
+    this.log(`Patching missing thread sessionId from thread.id (id: ${String(parsed.id)})`);
+    return true;
   }
 
   // ── Server Message Interception (for Bridge) ───────────────

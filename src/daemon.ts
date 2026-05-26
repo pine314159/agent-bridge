@@ -12,8 +12,8 @@ import {
 } from "./message-filter";
 import { TuiConnectionState } from "./tui-connection-state";
 import { DaemonLifecycle } from "./daemon-lifecycle";
-import { StateDirResolver } from "./state-dir";
 import { ConfigService } from "./config-service";
+import { resolveInstanceContext } from "./instance-context";
 import {
   CLOSE_CODE_REPLACED,
   CLOSE_CODE_EVICTED_STALE,
@@ -30,14 +30,15 @@ interface ControlSocketData {
   lastPongAt: number;
 }
 
-const stateDir = new StateDirResolver();
+const instanceContext = await resolveInstanceContext({ env: process.env });
+const stateDir = instanceContext.stateDir;
 stateDir.ensure();
-const configService = new ConfigService();
+const configService = new ConfigService(instanceContext.workspaceKey);
 const config = configService.loadOrDefault();
 
-const CODEX_APP_PORT = parseInt(process.env.CODEX_WS_PORT ?? String(config.codex.appPort), 10);
-const CODEX_PROXY_PORT = parseInt(process.env.CODEX_PROXY_PORT ?? String(config.codex.proxyPort), 10);
-const CONTROL_PORT = parseInt(process.env.AGENTBRIDGE_CONTROL_PORT ?? "4502", 10);
+const CODEX_APP_PORT = instanceContext.appPort;
+const CODEX_PROXY_PORT = instanceContext.proxyPort;
+const CONTROL_PORT = instanceContext.controlPort;
 const TUI_DISCONNECT_GRACE_MS = parseInt(process.env.TUI_DISCONNECT_GRACE_MS ?? "2500", 10);
 const CLAUDE_DISCONNECT_GRACE_MS = 5_000;
 const MAX_BUFFERED_MESSAGES = parseInt(process.env.AGENTBRIDGE_MAX_BUFFERED_MESSAGES ?? "100", 10);
@@ -46,10 +47,16 @@ const FILTER_MODE: FilterMode =
 const IDLE_SHUTDOWN_MS = parseInt(process.env.AGENTBRIDGE_IDLE_SHUTDOWN_MS ?? String(config.idleShutdownSeconds * 1000), 10);
 const ATTENTION_WINDOW_MS = parseInt(process.env.AGENTBRIDGE_ATTENTION_WINDOW_MS ?? String(config.turnCoordination.attentionWindowSeconds * 1000), 10);
 
-const daemonLifecycle = new DaemonLifecycle({ stateDir, controlPort: CONTROL_PORT, log });
+const daemonLifecycle = new DaemonLifecycle({
+  stateDir,
+  controlPort: CONTROL_PORT,
+  daemonEnv: instanceContext.env,
+  log,
+});
 
 const codex = new CodexAdapter(CODEX_APP_PORT, CODEX_PROXY_PORT, stateDir.logFile);
 const attachCmd = `codex --enable tui_app_server --remote ${codex.proxyUrl}`;
+const abgAttachCmd = `agentbridge codex --slot ${instanceContext.slot}`;
 
 let controlServer: ReturnType<typeof Bun.serve> | null = null;
 let attachedClaude: ServerWebSocket<ControlSocketData> | null = null;
@@ -666,6 +673,9 @@ function sendProtocolMessage(ws: ServerWebSocket<ControlSocketData>, message: Co
 function currentStatus(): DaemonStatus {
   const snapshot = tuiConnectionState.snapshot();
   return {
+    slot: instanceContext.slot,
+    workspaceKey: instanceContext.workspaceKey,
+    instanceKey: instanceContext.instanceKey,
     bridgeReady: tuiConnectionState.canReply(),
     tuiConnected: snapshot.tuiConnected,
     threadId: codex.activeThreadId,
@@ -677,7 +687,12 @@ function currentStatus(): DaemonStatus {
 }
 
 function currentWaitingMessage() {
-  return `⏳ Waiting for Codex TUI to connect. Run in another terminal:\n${attachCmd}`;
+  return [
+    "⏳ Waiting for Codex TUI to connect. Run in another terminal:",
+    abgAttachCmd,
+    "Or attach natively:",
+    attachCmd,
+  ].join("\n");
 }
 
 function currentReadyMessage() {
@@ -730,8 +745,14 @@ function removePidFile() {
 
 function writeStatusFile() {
   daemonLifecycle.writeStatus({
+    slot: instanceContext.slot,
+    workspaceKey: instanceContext.workspaceKey,
+    workspaceHash: instanceContext.workspaceHash,
+    instanceKey: instanceContext.instanceKey,
     proxyUrl: codex.proxyUrl,
     appServerUrl: codex.appServerUrl,
+    appPort: CODEX_APP_PORT,
+    proxyPort: CODEX_PROXY_PORT,
     controlPort: CONTROL_PORT,
     pid: process.pid,
   });
@@ -791,7 +812,7 @@ process.on("unhandledRejection", (reason: any) => {
 });
 
 function log(msg: string) {
-  const line = `[${new Date().toISOString()}] [AgentBridgeDaemon] ${msg}\n`;
+  const line = `[${new Date().toISOString()}] [AgentBridgeDaemon:${instanceContext.slot}] ${msg}\n`;
   process.stderr.write(line);
   try {
     appendFileSync(stateDir.logFile, line);

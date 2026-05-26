@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { resolve } from "node:path";
-import { existsSync, cpSync, rmSync } from "node:fs";
+import { existsSync, cpSync, readdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { MARKETPLACE_NAME, PLUGIN_NAME } from "../cli";
 import { findPackageRoot, registerMarketplace } from "./pkg-root";
@@ -78,7 +78,9 @@ export async function runDev() {
   const cacheDir = resolve(homedir(), ".claude", "plugins", "cache", MARKETPLACE_NAME, PLUGIN_NAME);
   if (existsSync(cacheDir)) {
     // Find the version directory (e.g., 0.1.0)
-    const versionDirs = Bun.spawnSync(["ls", cacheDir]).stdout.toString().trim().split("\n").filter(Boolean);
+    const versionDirs = readdirSync(cacheDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name);
     for (const ver of versionDirs) {
       const targetDir = resolve(cacheDir, ver);
       // Remove old cached files and copy fresh ones

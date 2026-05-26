@@ -1,24 +1,30 @@
 import { spawn } from "node:child_process";
+import { resolve } from "node:path";
 import { MARKETPLACE_NAME, PLUGIN_NAME } from "../cli";
 import { DaemonLifecycle } from "../daemon-lifecycle";
-import { StateDirResolver } from "../state-dir";
+import { parseSlotArg, resolveInstanceContext } from "../instance-context";
 
 /** Flags that AgentBridge owns and will inject automatically. */
 const OWNED_FLAGS = ["--channels", "--dangerously-load-development-channels"];
 
 export async function runClaude(args: string[]) {
+  const parsed = parseSlotArg(args);
   // Check for owned flag conflicts
-  checkOwnedFlagConflicts(args, "agentbridge claude", OWNED_FLAGS);
+  checkOwnedFlagConflicts(parsed.restArgs, "agentbridge claude", OWNED_FLAGS);
 
-  const stateDir = new StateDirResolver();
-  const controlPort = parseInt(process.env.AGENTBRIDGE_CONTROL_PORT ?? "4502", 10);
+  const workspaceCwd = resolveWorkspaceOverride(parsed.restArgs) ?? process.cwd();
+  const context = await resolveInstanceContext({ args, cwd: workspaceCwd, env: process.env });
   const lifecycle = new DaemonLifecycle({
-    stateDir,
-    controlPort,
-    log: (msg) => console.error(`[agentbridge] ${msg}`),
+    stateDir: context.stateDir,
+    controlPort: context.controlPort,
+    daemonEnv: context.env,
+    log: (msg) => console.error(`${context.logPrefix} ${msg}`),
   });
 
   lifecycle.clearKilled();
+  if (context.usedLegacyPorts) {
+    console.error(`${context.logPrefix} Using legacy default ports for slot default.`);
+  }
 
   // Channel entry format: "server:<mcp-server-name>" for MCP-based channels,
   // or "plugin:<plugin>@<marketplace>" for plugin-based channels.
@@ -31,12 +37,13 @@ export async function runClaude(args: string[]) {
   // Once published to the official marketplace, switch to --channels.
   const fullArgs = [
     "--dangerously-load-development-channels", channelEntry,
-    ...args,
+    ...parsed.restArgs,
   ];
 
   const child = spawn("claude", fullArgs, {
+    cwd: process.cwd(),
     stdio: "inherit",
-    env: process.env,
+    env: context.env,
   });
 
   child.on("exit", (code) => {
@@ -52,6 +59,46 @@ export async function runClaude(args: string[]) {
     console.error(`Error starting Claude Code: ${err.message}`);
     process.exit(1);
   });
+}
+
+export function resolveWorkspaceOverride(args: string[]): string | null {
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === "--add-dir") {
+      const value = args[index + 1];
+      if (value && !value.startsWith("-")) {
+        return resolve(value);
+      }
+      return null;
+    }
+    if (arg.startsWith("--add-dir=")) {
+      const value = arg.slice("--add-dir=".length);
+      return value ? resolve(value) : null;
+    }
+  }
+  return null;
+}
+
+export function stripWorkspaceOverrideArgs(args: string[]): string[] {
+  const stripped: string[] = [];
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === "--add-dir") {
+      const value = args[index + 1];
+      if (value && !value.startsWith("-")) {
+        index += 1;
+        continue;
+      }
+    }
+    if (arg.startsWith("--add-dir=")) {
+      const value = arg.slice("--add-dir=".length);
+      if (value) {
+        continue;
+      }
+    }
+    stripped.push(arg);
+  }
+  return stripped;
 }
 
 /**

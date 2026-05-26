@@ -16,16 +16,26 @@ import { join } from "path";
 import { homedir, platform } from "os";
 
 class StateDirResolver {
+  rootDir;
+  workspaceHash;
+  slot;
   stateDir;
-  constructor(envOverride) {
+  constructor(envOverride, instanceScope) {
     const override = envOverride ?? process.env.AGENTBRIDGE_STATE_DIR;
     if (override) {
-      this.stateDir = override;
+      this.rootDir = override;
     } else if (platform() === "darwin") {
-      this.stateDir = join(homedir(), "Library", "Application Support", "AgentBridge");
+      this.rootDir = join(homedir(), "Library", "Application Support", "AgentBridge");
     } else {
       const xdgState = process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
-      this.stateDir = join(xdgState, "agentbridge");
+      this.rootDir = join(xdgState, "agentbridge");
+    }
+    this.workspaceHash = instanceScope?.workspaceHash;
+    this.slot = instanceScope?.slot;
+    if (instanceScope) {
+      this.stateDir = join(this.rootDir, "instances", instanceScope.workspaceHash, instanceScope.slot);
+    } else {
+      this.stateDir = this.rootDir;
     }
   }
   ensure() {
@@ -106,6 +116,10 @@ function isAppServerResponseMessage(value) {
 }
 
 // src/codex-adapter.ts
+function isRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 class CodexAdapter extends EventEmitter {
   static RESPONSE_TRACKING_TTL_MS = 30000;
   proc = null;
@@ -937,6 +951,9 @@ class CodexAdapter extends EventEmitter {
     return null;
   }
   patchResponse(parsed, raw) {
+    if (this.patchMissingThreadSessionId(parsed)) {
+      return JSON.stringify(parsed);
+    }
     if (isAppServerResponseMessage(parsed) && parsed.error && parsed.id !== undefined) {
       const errMsg = parsed.error.message ?? "";
       if (errMsg.includes("rate limits") || errMsg.includes("rateLimits")) {
@@ -958,6 +975,28 @@ class CodexAdapter extends EventEmitter {
       }
     }
     return raw;
+  }
+  patchMissingThreadSessionId(parsed) {
+    if (!isAppServerResponseMessage(parsed) || parsed.error || !isRecord(parsed.result)) {
+      return false;
+    }
+    const hasResultSessionId = typeof parsed.result.sessionId === "string" && parsed.result.sessionId.length > 0;
+    const thread = parsed.result.thread;
+    const hasThreadSessionId = isRecord(thread) && typeof thread.sessionId === "string" && thread.sessionId.length > 0;
+    if (hasResultSessionId && hasThreadSessionId) {
+      return false;
+    }
+    if (!isRecord(thread) || typeof thread.id !== "string" || thread.id.length === 0) {
+      return false;
+    }
+    if (!hasResultSessionId) {
+      parsed.result.sessionId = thread.id;
+    }
+    if (!hasThreadSessionId) {
+      thread.sessionId = thread.id;
+    }
+    this.log(`Patching missing thread sessionId from thread.id (id: ${String(parsed.id)})`);
+    return true;
   }
   interceptServerMessage(msg, connId) {
     this.handleTrackedResponse(msg, connId);
@@ -1486,17 +1525,35 @@ class TuiConnectionState {
 // src/daemon-lifecycle.ts
 import { spawn as spawn2, execFileSync } from "child_process";
 import { existsSync as existsSync2, readFileSync, unlinkSync, writeFileSync, openSync, closeSync, constants } from "fs";
+import { platform as platform2 } from "os";
 import { fileURLToPath } from "url";
-var DAEMON_ENTRY = process.env.AGENTBRIDGE_DAEMON_ENTRY ?? "./daemon.ts";
-var DAEMON_PATH = fileURLToPath(new URL(DAEMON_ENTRY, import.meta.url));
+var DAEMON_PATH = resolveDaemonPath();
+function resolveDaemonPath() {
+  if (process.env.AGENTBRIDGE_DAEMON_ENTRY) {
+    return fileURLToPath(new URL(process.env.AGENTBRIDGE_DAEMON_ENTRY, import.meta.url));
+  }
+  for (const candidate of [
+    "./daemon.ts",
+    "./daemon.js",
+    "../plugins/agentbridge/server/daemon.js"
+  ]) {
+    const path = fileURLToPath(new URL(candidate, import.meta.url));
+    if (existsSync2(path)) {
+      return path;
+    }
+  }
+  return fileURLToPath(new URL("./daemon.ts", import.meta.url));
+}
 
 class DaemonLifecycle {
   stateDir;
   controlPort;
+  daemonEnv;
   log;
   constructor(opts) {
     this.stateDir = opts.stateDir;
     this.controlPort = opts.controlPort;
+    this.daemonEnv = opts.daemonEnv;
     this.log = opts.log;
   }
   get healthUrl() {
@@ -1632,8 +1689,9 @@ class DaemonLifecycle {
       cwd: process.cwd(),
       env: {
         ...process.env,
+        ...this.daemonEnv,
         AGENTBRIDGE_CONTROL_PORT: String(this.controlPort),
-        AGENTBRIDGE_STATE_DIR: this.stateDir.dir
+        AGENTBRIDGE_STATE_DIR: this.stateDir.rootDir
       },
       detached: true,
       stdio: "ignore"
@@ -1722,12 +1780,8 @@ class DaemonLifecycle {
     return true;
   }
   isDaemonProcess(pid) {
-    try {
-      const cmd = execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf-8" }).trim();
-      return cmd.includes("daemon") && (cmd.includes("agentbridge") || cmd.includes("agent_bridge"));
-    } catch {
-      return false;
-    }
+    const cmd = getProcessCommand(pid);
+    return cmd.includes("daemon") && (cmd.includes("agentbridge") || cmd.includes("agent_bridge") || cmd.includes("agent-bridge"));
   }
   cleanup() {
     this.removePidFile();
@@ -1741,6 +1795,17 @@ function isProcessAlive(pid) {
     return true;
   } catch {
     return false;
+  }
+}
+function getProcessCommand(pid) {
+  try {
+    if (platform2() === "win32") {
+      const script = `(Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}").CommandLine`;
+      return execFileSync("powershell.exe", ["-NoProfile", "-Command", script], { encoding: "utf-8" }).trim();
+    }
+    return execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf-8" }).trim();
+  } catch {
+    return "";
   }
 }
 
@@ -1760,7 +1825,7 @@ var DEFAULT_CONFIG = {
 };
 var CONFIG_DIR = ".agentbridge";
 var CONFIG_FILE = "config.json";
-function isRecord(value) {
+function isRecord2(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function normalizeInteger(value, fallback) {
@@ -1774,12 +1839,12 @@ function normalizeInteger(value, fallback) {
   return fallback;
 }
 function normalizeConfig(raw) {
-  if (!isRecord(raw))
+  if (!isRecord2(raw))
     return null;
   const config = raw;
-  const codex = isRecord(config.codex) ? config.codex : {};
-  const daemon = isRecord(config.daemon) ? config.daemon : {};
-  const turnCoordination = isRecord(config.turnCoordination) ? config.turnCoordination : {};
+  const codex = isRecord2(config.codex) ? config.codex : {};
+  const daemon = isRecord2(config.daemon) ? config.daemon : {};
+  const turnCoordination = isRecord2(config.turnCoordination) ? config.turnCoordination : {};
   return {
     version: typeof config.version === "string" ? config.version : DEFAULT_CONFIG.version,
     codex: {
@@ -1839,6 +1904,300 @@ class ConfigService {
   }
 }
 
+// src/instance-context.ts
+import { createHash } from "crypto";
+import { existsSync as existsSync5 } from "fs";
+import { dirname, resolve } from "path";
+import { platform as platform3 } from "os";
+
+// src/port-allocator.ts
+import { existsSync as existsSync4, readFileSync as readFileSync3, writeFileSync as writeFileSync3 } from "fs";
+import { request } from "http";
+import { createServer } from "net";
+var DEFAULT_MIN_PORT = 46000;
+var DEFAULT_MAX_PORT = 59999;
+var PORT_GROUP_SIZE = 3;
+async function allocatePorts(options) {
+  const statusPorts = readStatusPorts(options.stateDir);
+  if (statusPorts && statusPorts.instanceKey === options.instanceKey) {
+    if (await isInstanceHealthy(statusPorts.controlPort, options.instanceKey)) {
+      persistPorts(options.stateDir, options.instanceKey, statusPorts);
+      return statusPorts;
+    }
+  }
+  const persisted = readPersistedPorts(options.stateDir);
+  if (persisted && persisted.instanceKey === options.instanceKey) {
+    if (await canUsePortGroup(persisted, options.instanceKey)) {
+      return persisted;
+    }
+  }
+  const preferred = options.preferredPorts;
+  if (preferred && await arePortsAvailable(preferred)) {
+    persistPorts(options.stateDir, options.instanceKey, preferred);
+    return preferred;
+  }
+  const allocated = await probePortGroups(options);
+  persistPorts(options.stateDir, options.instanceKey, allocated);
+  return allocated;
+}
+function deriveBasePort(instanceKey, minPort = DEFAULT_MIN_PORT, maxPort = DEFAULT_MAX_PORT) {
+  const groupCount = Math.floor((maxPort - minPort + 1) / PORT_GROUP_SIZE);
+  const hashPrefix = instanceKey.replace(/[^a-fA-F0-9]/g, "").slice(0, 8) || "0";
+  const offset = Number.parseInt(hashPrefix, 16) % groupCount;
+  return minPort + offset * PORT_GROUP_SIZE;
+}
+function readPersistedPorts(stateDir) {
+  try {
+    if (!existsSync4(stateDir.portsFile))
+      return null;
+    const raw = JSON.parse(readFileSync3(stateDir.portsFile, "utf-8"));
+    if (!isValidPort(raw.appPort) || !isValidPort(raw.proxyPort) || !isValidPort(raw.controlPort)) {
+      return null;
+    }
+    return {
+      instanceKey: typeof raw.instanceKey === "string" ? raw.instanceKey : undefined,
+      appPort: raw.appPort,
+      proxyPort: raw.proxyPort,
+      controlPort: raw.controlPort
+    };
+  } catch {
+    return null;
+  }
+}
+function persistPorts(stateDir, instanceKey, ports) {
+  stateDir.ensure();
+  writeFileSync3(stateDir.portsFile, JSON.stringify({ instanceKey, ...ports }, null, 2) + `
+`, "utf-8");
+}
+async function canUsePortGroup(ports, instanceKey) {
+  if (await isInstanceHealthy(ports.controlPort, instanceKey))
+    return true;
+  return arePortsAvailable(ports);
+}
+async function probePortGroups(options) {
+  const minPort = options.minPort ?? DEFAULT_MIN_PORT;
+  const maxPort = options.maxPort ?? DEFAULT_MAX_PORT;
+  const groupCount = Math.floor((maxPort - minPort + 1) / PORT_GROUP_SIZE);
+  const start = deriveBasePort(options.instanceKey, minPort, maxPort);
+  for (let i = 0;i < groupCount; i++) {
+    const base = minPort + ((start - minPort) / PORT_GROUP_SIZE + i) % groupCount * PORT_GROUP_SIZE;
+    const ports = { appPort: base, proxyPort: base + 1, controlPort: base + 2 };
+    if (await arePortsAvailable(ports)) {
+      return ports;
+    }
+  }
+  throw new Error(`No available AgentBridge port group for slot "${options.slot}" in range ${minPort}-${maxPort}`);
+}
+async function arePortsAvailable(ports) {
+  const checks = await Promise.all([
+    isPortAvailable(ports.appPort),
+    isPortAvailable(ports.proxyPort),
+    isPortAvailable(ports.controlPort)
+  ]);
+  return checks.every(Boolean);
+}
+function isPortAvailable(port) {
+  return new Promise((resolve) => {
+    const server = createServer();
+    server.once("error", () => resolve(false));
+    server.once("listening", () => {
+      server.close(() => resolve(true));
+    });
+    server.listen(port, "127.0.0.1");
+  });
+}
+async function isInstanceHealthy(controlPort, instanceKey) {
+  return new Promise((resolve) => {
+    const req = request({
+      hostname: "127.0.0.1",
+      port: controlPort,
+      path: "/healthz",
+      method: "GET",
+      timeout: 500
+    }, (res) => {
+      if (res.statusCode !== 200) {
+        res.resume();
+        resolve(false);
+        return;
+      }
+      let body = "";
+      res.setEncoding("utf-8");
+      res.on("data", (chunk) => {
+        body += chunk;
+        if (body.length > 16384) {
+          req.destroy();
+          resolve(false);
+        }
+      });
+      res.on("end", () => {
+        try {
+          const parsed = JSON.parse(body);
+          resolve(parsed.instanceKey === instanceKey);
+        } catch {
+          resolve(false);
+        }
+      });
+    });
+    req.on("timeout", () => {
+      req.destroy();
+      resolve(false);
+    });
+    req.on("error", () => resolve(false));
+    req.end();
+  });
+}
+function isValidPort(value) {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 65535;
+}
+function readStatusPorts(stateDir) {
+  try {
+    if (!existsSync4(stateDir.statusFile))
+      return null;
+    const raw = JSON.parse(readFileSync3(stateDir.statusFile, "utf-8"));
+    if (!isValidPort(raw.appPort) || !isValidPort(raw.proxyPort) || !isValidPort(raw.controlPort)) {
+      return null;
+    }
+    return {
+      instanceKey: typeof raw.instanceKey === "string" ? raw.instanceKey : undefined,
+      appPort: raw.appPort,
+      proxyPort: raw.proxyPort,
+      controlPort: raw.controlPort,
+      pid: typeof raw.pid === "number" ? raw.pid : undefined
+    };
+  } catch {
+    return null;
+  }
+}
+
+// src/instance-context.ts
+var DEFAULT_SLOT = "default";
+var SLOT_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+var GLOBAL_SLOT_NAMESPACE = "global";
+async function resolveInstanceContext(options = {}) {
+  const env = options.env ?? process.env;
+  const cwd = resolve(options.cwd ?? process.cwd());
+  const parsed = parseSlotArg(options.args ?? []);
+  const slot = env.AGENTBRIDGE_SLOT ?? parsed.slot;
+  validateSlot(slot);
+  const workspaceKey = normalizeWorkspaceKey(env.AGENTBRIDGE_WORKSPACE_KEY ?? resolveWorkspace(cwd));
+  const workspaceHash = env.AGENTBRIDGE_WORKSPACE_HASH ?? resolveSlotNamespaceHash();
+  const instanceKey = env.AGENTBRIDGE_INSTANCE_KEY ?? stableHash(slot);
+  const stateDir = new StateDirResolver(env.AGENTBRIDGE_STATE_DIR, { workspaceHash, slot });
+  const config = new ConfigService(workspaceKey).loadOrDefault();
+  const preferredPorts = getPreferredPorts(env, slot, config.codex);
+  const ports = await allocatePorts({ instanceKey, slot, stateDir, preferredPorts });
+  const usedLegacyPorts = slot === DEFAULT_SLOT && !hasExplicitPorts(env) && !!preferredPorts && ports.appPort === preferredPorts.appPort && ports.proxyPort === preferredPorts.proxyPort && ports.controlPort === preferredPorts.controlPort;
+  return {
+    workspaceKey,
+    workspaceHash,
+    slot,
+    instanceKey,
+    stateDir,
+    appPort: ports.appPort,
+    proxyPort: ports.proxyPort,
+    controlPort: ports.controlPort,
+    logPrefix: `[agentbridge:${slot}]`,
+    usedLegacyPorts,
+    env: {
+      ...env,
+      AGENTBRIDGE_SLOT: slot,
+      AGENTBRIDGE_WORKSPACE_KEY: workspaceKey,
+      AGENTBRIDGE_WORKSPACE_HASH: workspaceHash,
+      AGENTBRIDGE_INSTANCE_KEY: instanceKey,
+      AGENTBRIDGE_STATE_DIR: stateDir.rootDir,
+      CODEX_WS_PORT: String(ports.appPort),
+      CODEX_PROXY_PORT: String(ports.proxyPort),
+      AGENTBRIDGE_CONTROL_PORT: String(ports.controlPort)
+    }
+  };
+}
+function parseSlotArg(args) {
+  const restArgs = [];
+  let slot = DEFAULT_SLOT;
+  for (let i = 0;i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--slot") {
+      const value = args[i + 1];
+      if (!value || value.startsWith("-")) {
+        throw new Error(slotError("Slot value is required after --slot."));
+      }
+      validateSlot(value);
+      slot = value;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--slot=")) {
+      const value = arg.slice("--slot=".length);
+      validateSlot(value);
+      slot = value;
+      continue;
+    }
+    restArgs.push(arg);
+  }
+  return { slot, restArgs };
+}
+function validateSlot(slot) {
+  if (!SLOT_PATTERN.test(slot)) {
+    throw new Error(slotError(`Invalid slot "${slot}".`));
+  }
+}
+function resolveWorkspace(cwd) {
+  let current = normalizeWorkspaceKey(cwd);
+  while (true) {
+    if (existsSync5(resolve(current, ".git"))) {
+      return current;
+    }
+    const parent = dirname(current);
+    if (parent === current) {
+      return normalizeWorkspaceKey(cwd);
+    }
+    current = parent;
+  }
+}
+function normalizeWorkspaceKey(workspacePath) {
+  const normalized = resolve(workspacePath);
+  if (platform3() !== "win32") {
+    return normalized;
+  }
+  return normalized.replaceAll("/", "\\").toLowerCase();
+}
+function stableHash(value) {
+  return createHash("sha256").update(value).digest("hex").slice(0, 16);
+}
+function getPreferredPorts(env, slot, codexConfig) {
+  if (hasExplicitPorts(env)) {
+    return {
+      appPort: parsePort(env.CODEX_WS_PORT, "CODEX_WS_PORT"),
+      proxyPort: parsePort(env.CODEX_PROXY_PORT, "CODEX_PROXY_PORT"),
+      controlPort: parsePort(env.AGENTBRIDGE_CONTROL_PORT, "AGENTBRIDGE_CONTROL_PORT")
+    };
+  }
+  if (slot === DEFAULT_SLOT) {
+    return {
+      appPort: codexConfig.appPort,
+      proxyPort: codexConfig.proxyPort,
+      controlPort: 4502
+    };
+  }
+  return;
+}
+function hasExplicitPorts(env) {
+  return !!(env.CODEX_WS_PORT && env.CODEX_PROXY_PORT && env.AGENTBRIDGE_CONTROL_PORT);
+}
+function parsePort(value, name) {
+  const port = Number.parseInt(value ?? "", 10);
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+    throw new Error(`Invalid ${name}: ${value}`);
+  }
+  return port;
+}
+function slotError(message) {
+  return `${message} Slot names must be 1-64 characters and may only contain letters, numbers, '.', '_' and '-'.`;
+}
+function resolveSlotNamespaceHash() {
+  return GLOBAL_SLOT_NAMESPACE;
+}
+
 // src/control-protocol.ts
 var CLOSE_CODE_REPLACED = 4001;
 var CLOSE_CODE_EVICTED_STALE = 4002;
@@ -1886,22 +2245,29 @@ async function probeLiveness(target, options) {
 }
 
 // src/daemon.ts
-var stateDir = new StateDirResolver;
+var instanceContext = await resolveInstanceContext({ env: process.env });
+var stateDir = instanceContext.stateDir;
 stateDir.ensure();
-var configService = new ConfigService;
+var configService = new ConfigService(instanceContext.workspaceKey);
 var config = configService.loadOrDefault();
-var CODEX_APP_PORT = parseInt(process.env.CODEX_WS_PORT ?? String(config.codex.appPort), 10);
-var CODEX_PROXY_PORT = parseInt(process.env.CODEX_PROXY_PORT ?? String(config.codex.proxyPort), 10);
-var CONTROL_PORT = parseInt(process.env.AGENTBRIDGE_CONTROL_PORT ?? "4502", 10);
+var CODEX_APP_PORT = instanceContext.appPort;
+var CODEX_PROXY_PORT = instanceContext.proxyPort;
+var CONTROL_PORT = instanceContext.controlPort;
 var TUI_DISCONNECT_GRACE_MS = parseInt(process.env.TUI_DISCONNECT_GRACE_MS ?? "2500", 10);
 var CLAUDE_DISCONNECT_GRACE_MS = 5000;
 var MAX_BUFFERED_MESSAGES = parseInt(process.env.AGENTBRIDGE_MAX_BUFFERED_MESSAGES ?? "100", 10);
 var FILTER_MODE = process.env.AGENTBRIDGE_FILTER_MODE === "full" ? "full" : "filtered";
 var IDLE_SHUTDOWN_MS = parseInt(process.env.AGENTBRIDGE_IDLE_SHUTDOWN_MS ?? String(config.idleShutdownSeconds * 1000), 10);
 var ATTENTION_WINDOW_MS = parseInt(process.env.AGENTBRIDGE_ATTENTION_WINDOW_MS ?? String(config.turnCoordination.attentionWindowSeconds * 1000), 10);
-var daemonLifecycle = new DaemonLifecycle({ stateDir, controlPort: CONTROL_PORT, log });
+var daemonLifecycle = new DaemonLifecycle({
+  stateDir,
+  controlPort: CONTROL_PORT,
+  daemonEnv: instanceContext.env,
+  log
+});
 var codex = new CodexAdapter(CODEX_APP_PORT, CODEX_PROXY_PORT, stateDir.logFile);
 var attachCmd = `codex --enable tui_app_server --remote ${codex.proxyUrl}`;
+var abgAttachCmd = `agentbridge codex --slot ${instanceContext.slot}`;
 var controlServer = null;
 var attachedClaude = null;
 var nextControlClientId = 0;
@@ -2364,6 +2730,9 @@ function sendProtocolMessage(ws, message) {
 function currentStatus() {
   const snapshot = tuiConnectionState.snapshot();
   return {
+    slot: instanceContext.slot,
+    workspaceKey: instanceContext.workspaceKey,
+    instanceKey: instanceContext.instanceKey,
     bridgeReady: tuiConnectionState.canReply(),
     tuiConnected: snapshot.tuiConnected,
     threadId: codex.activeThreadId,
@@ -2374,8 +2743,13 @@ function currentStatus() {
   };
 }
 function currentWaitingMessage() {
-  return `\u23F3 Waiting for Codex TUI to connect. Run in another terminal:
-${attachCmd}`;
+  return [
+    "\u23F3 Waiting for Codex TUI to connect. Run in another terminal:",
+    abgAttachCmd,
+    "Or attach natively:",
+    attachCmd
+  ].join(`
+`);
 }
 function currentReadyMessage() {
   return `\u2705 Codex TUI connected (${codex.activeThreadId}). Bridge ready.`;
@@ -2418,8 +2792,14 @@ function removePidFile() {
 }
 function writeStatusFile() {
   daemonLifecycle.writeStatus({
+    slot: instanceContext.slot,
+    workspaceKey: instanceContext.workspaceKey,
+    workspaceHash: instanceContext.workspaceHash,
+    instanceKey: instanceContext.instanceKey,
     proxyUrl: codex.proxyUrl,
     appServerUrl: codex.appServerUrl,
+    appPort: CODEX_APP_PORT,
+    proxyPort: CODEX_PROXY_PORT,
     controlPort: CONTROL_PORT,
     pid: process.pid
   });
@@ -2471,7 +2851,7 @@ process.on("unhandledRejection", (reason) => {
   log(`UNHANDLED REJECTION: ${reason?.stack ?? reason}`);
 });
 function log(msg) {
-  const line = `[${new Date().toISOString()}] [AgentBridgeDaemon] ${msg}
+  const line = `[${new Date().toISOString()}] [AgentBridgeDaemon:${instanceContext.slot}] ${msg}
 `;
   process.stderr.write(line);
   try {

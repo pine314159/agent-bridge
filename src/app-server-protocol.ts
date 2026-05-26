@@ -77,11 +77,13 @@ export interface TurnStartParams {
 }
 
 export interface ThreadStartResponse {
+  sessionId?: string;
   thread?: AppServerThread;
   [key: string]: unknown;
 }
 
 export interface ThreadResumeResponse {
+  sessionId?: string;
   thread?: AppServerThread;
   [key: string]: unknown;
 }

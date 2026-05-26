@@ -10,11 +10,10 @@ import {
   mkdirSync,
 } from "node:fs";
 import { dirname } from "node:path";
-import { StateDirResolver } from "../state-dir";
-import { ConfigService } from "../config-service";
 import { DaemonLifecycle } from "../daemon-lifecycle";
 import { StderrRingBuffer } from "../stderr-ring-buffer";
-import { checkOwnedFlagConflicts } from "./claude";
+import { checkOwnedFlagConflicts, resolveWorkspaceOverride, stripWorkspaceOverrideArgs } from "./claude";
+import { parseSlotArg, resolveInstanceContext } from "../instance-context";
 
 /**
  * Write a timestamped entry to the codex wrapper log.
@@ -40,12 +39,12 @@ function appendWrapperLog(path: string, entry: string): void {
  * up in `~/.codex/log/codex-tui.log` and on stderr (which we also tee).
  * User-provided values take precedence — we only set defaults.
  */
-function buildChildEnv(): NodeJS.ProcessEnv {
+function buildChildEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   return {
-    ...process.env,
-    RUST_BACKTRACE: process.env.RUST_BACKTRACE ?? "full",
+    ...baseEnv,
+    RUST_BACKTRACE: baseEnv.RUST_BACKTRACE ?? "full",
     RUST_LOG:
-      process.env.RUST_LOG ??
+      baseEnv.RUST_LOG ??
       "info,codex_core=debug,codex_tui=debug,codex_app_server=debug",
   };
 }
@@ -125,19 +124,21 @@ export function buildCodexArgs(userArgs: string[], proxyUrl: string): BuildArgsR
 }
 
 export async function runCodex(args: string[]) {
+  const parsed = parseSlotArg(args);
+  const userArgs = stripWorkspaceOverrideArgs(parsed.restArgs);
   // Check for owned flag conflicts
-  checkOwnedFlagConflicts(args, "agentbridge codex", OWNED_FLAGS);
+  checkOwnedFlagConflicts(userArgs, "agentbridge codex", OWNED_FLAGS);
 
   // Specifically check for --enable tui_app_server (not all --enable values)
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--enable" && args[i + 1] === "tui_app_server") {
+  for (let i = 0; i < userArgs.length; i++) {
+    if (userArgs[i] === "--enable" && userArgs[i + 1] === "tui_app_server") {
       console.error(`Error: "--enable tui_app_server" is automatically set by agentbridge codex.`);
       console.error("");
       console.error("If you need full control over these flags, use the native command directly:");
       console.error("  codex [your flags here]");
       process.exit(1);
     }
-    if (args[i] === "--enable=tui_app_server") {
+    if (userArgs[i] === "--enable=tui_app_server") {
       console.error(`Error: "--enable=tui_app_server" is automatically set by agentbridge codex.`);
       console.error("");
       console.error("If you need full control over these flags, use the native command directly:");
@@ -146,26 +147,29 @@ export async function runCodex(args: string[]) {
     }
   }
 
-  const stateDir = new StateDirResolver();
-  const configService = new ConfigService();
-  const config = configService.loadOrDefault();
-  const controlPort = parseInt(process.env.AGENTBRIDGE_CONTROL_PORT ?? "4502", 10);
+  const workspaceCwd = resolveWorkspaceOverride(parsed.restArgs) ?? process.cwd();
+  const context = await resolveInstanceContext({ args, cwd: workspaceCwd, env: process.env });
+  const stateDir = context.stateDir;
 
   const lifecycle = new DaemonLifecycle({
     stateDir,
-    controlPort,
-    log: (msg) => console.error(`[agentbridge] ${msg}`),
+    controlPort: context.controlPort,
+    daemonEnv: context.env,
+    log: (msg) => console.error(`${context.logPrefix} ${msg}`),
   });
 
   // Ensure daemon is running
-  console.error("[agentbridge] Ensuring daemon is running...");
+  if (context.usedLegacyPorts) {
+    console.error(`${context.logPrefix} Using legacy default ports for slot default.`);
+  }
+  console.error(`${context.logPrefix} Ensuring daemon is running...`);
   try {
     lifecycle.clearKilled();
     await lifecycle.ensureRunning();
-    console.error("[agentbridge] Daemon is ready.");
+    console.error(`${context.logPrefix} Daemon is ready.`);
   } catch (err: any) {
-    console.error(`[agentbridge] Failed to start daemon: ${err.message}`);
-    console.error("[agentbridge] Try: agentbridge kill && agentbridge claude");
+    console.error(`${context.logPrefix} Failed to start daemon: ${err.message}`);
+    console.error(`${context.logPrefix} Try: agentbridge kill --slot ${context.slot} && agentbridge claude --slot ${context.slot}`);
     process.exit(1);
   }
 
@@ -175,14 +179,14 @@ export async function runCodex(args: string[]) {
   if (status?.proxyUrl) {
     proxyUrl = status.proxyUrl;
   } else {
-    proxyUrl = `ws://127.0.0.1:${config.codex.proxyPort}`;
-    console.error(`[agentbridge] No daemon status found, using config default: ${proxyUrl}`);
+    proxyUrl = `ws://127.0.0.1:${context.proxyPort}`;
+    console.error(`${context.logPrefix} No daemon status found, using instance proxy: ${proxyUrl}`);
   }
 
   try {
     await waitForProxyReady(proxyUrl);
   } catch (err: any) {
-    console.error(`[agentbridge] ${err.message}`);
+    console.error(`${context.logPrefix} ${err.message}`);
     process.exit(1);
   }
 
@@ -239,7 +243,7 @@ export async function runCodex(args: string[]) {
     }
   }
 
-  const { fullArgs } = buildCodexArgs(args, proxyUrl);
+  const { fullArgs } = buildCodexArgs(userArgs, proxyUrl);
 
   // Capture the last 64KB of child stderr so the "ERROR: ..." line from
   // codex-rs on ExitReason::Fatal survives even when stdio is inherited by
@@ -257,7 +261,7 @@ export async function runCodex(args: string[]) {
   const child = spawn("codex", fullArgs, {
     // inherit stdin + stdout (TUI needs raw TTY), pipe stderr so we can tee.
     stdio: ["inherit", "inherit", "pipe"],
-    env: buildChildEnv(),
+    env: buildChildEnv(context.env),
   });
 
   if (typeof child.pid === "number") {

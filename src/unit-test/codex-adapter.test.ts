@@ -288,8 +288,41 @@ describe("CodexAdapter turn state machine", () => {
     }));
 
     expect(forwarded).not.toBeNull();
+    expect(JSON.parse(forwarded!).result.sessionId).toBe("thread-from-response");
+    expect(JSON.parse(forwarded!).result.thread.sessionId).toBe("thread-from-response");
     expect(adapter.activeThreadId).toBe("thread-from-response");
     expect(readyEvents).toEqual(["thread-from-response"]);
+
+    adapter.clearResponseTrackingState();
+  });
+
+  test("patches missing sessionId on thread/start responses for newer Codex TUI", () => {
+    const adapter = createAdapter();
+    const appSent: string[] = [];
+    adapter.appServerWs = { readyState: WebSocket.OPEN, send: (data: string) => appSent.push(data) } as any;
+    adapter.tuiConnId = 1;
+
+    const ws = { data: { connId: 1 } } as any;
+    adapter.onTuiMessage(ws, JSON.stringify({
+      id: "client-thread-start",
+      method: "thread/start",
+      params: {},
+    }));
+
+    const proxyId = JSON.parse(appSent[0]).id;
+    const forwarded = adapter.handleAppServerPayload(JSON.stringify({
+      id: proxyId,
+      result: { thread: { id: "thread-from-response" } },
+    }));
+
+    expect(forwarded).not.toBeNull();
+    expect(JSON.parse(forwarded!)).toEqual({
+      id: "client-thread-start",
+      result: {
+        sessionId: "thread-from-response",
+        thread: { id: "thread-from-response", sessionId: "thread-from-response" },
+      },
+    });
 
     adapter.clearResponseTrackingState();
   });

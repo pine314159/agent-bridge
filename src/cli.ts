@@ -9,6 +9,7 @@
  *   agentbridge claude      — Start Claude Code with push channel flags
  *   agentbridge codex       — Start Codex TUI connected to daemon
  *   agentbridge kill        — Force kill all AgentBridge processes
+ *   agentbridge slots       — List running slots
  */
 
 const args = process.argv.slice(2);
@@ -39,7 +40,12 @@ async function main() {
       break;
     case "kill":
       const { runKill } = await import("./cli/kill");
-      await runKill();
+      await runKill(restArgs);
+      break;
+    case "slots":
+    case "status":
+      const { runSlots } = await import("./cli/slots");
+      await runSlots(restArgs);
       break;
     case "--help":
     case "-h":
@@ -59,7 +65,7 @@ async function main() {
 
 function printHelp() {
   console.log(`
-AgentBridge — Multi-agent collaboration bridge
+AgentBridge - Multi-agent collaboration bridge
 
 Usage:
   agentbridge <command> [args...]
@@ -70,19 +76,25 @@ Commands:
   dev               Register local marketplace + install plugin (for local dev)
   claude [args...]  Start Claude Code with push channel enabled
   codex [args...]   Start Codex TUI connected to AgentBridge daemon
-  kill              Force kill all AgentBridge processes
+  kill [args...]    Force kill AgentBridge processes for a slot
+  slots [options]   List running slots for the current workspace
 
 Options:
   --help, -h        Show this help message
   --version, -v     Show version
+  --slot <name>     Select AgentBridge slot for claude, codex, or kill
 
 Examples:
   abg init                     # First-time setup
   abg claude                   # Start Claude Code
+  abg claude --slot alpha      # Start Claude Code for slot alpha
   abg claude --resume          # Start Claude Code and resume session
   abg codex                    # Start Codex TUI
+  abg codex --slot alpha       # Start Codex TUI for slot alpha
   abg codex --model o3         # Start Codex with specific model
-  abg kill                     # Emergency: kill all processes
+  abg kill --slot alpha        # Emergency: kill slot alpha processes
+  abg slots                    # List running slots in this workspace
+  abg slots --all              # List running slots across workspaces
 `.trim());
 }
 

@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { compareVersions } from "../cli/init";
-import { checkOwnedFlagConflicts } from "../cli/claude";
+import { checkOwnedFlagConflicts, resolveWorkspaceOverride, stripWorkspaceOverrideArgs } from "../cli/claude";
 import { buildCodexArgs } from "../cli/codex";
+import { collectSlotStates } from "../cli/slots";
 
 describe("CLI: version comparison", () => {
   test("equal versions return 0", () => {
@@ -128,6 +132,30 @@ describe("CLI: owned flag conflict detection", () => {
   });
 });
 
+describe("CLI: claude workspace resolution", () => {
+  test("uses --add-dir value as AgentBridge workspace", () => {
+    expect(resolveWorkspaceOverride(["--add-dir", "F:/L22/development", "--resume"])).toMatch(/L22[\\/]development$/);
+  });
+
+  test("uses --add-dir=value as AgentBridge workspace", () => {
+    expect(resolveWorkspaceOverride(["--add-dir=F:/L22/development"])).toMatch(/L22[\\/]development$/);
+  });
+
+  test("falls back when --add-dir has no value", () => {
+    expect(resolveWorkspaceOverride(["--add-dir"])).toBeNull();
+  });
+
+  test("strips valid --add-dir pair before spawning codex", () => {
+    expect(stripWorkspaceOverrideArgs(["--add-dir", "F:/L22/development", "resume"]))
+      .toEqual(["resume"]);
+  });
+
+  test("strips valid --add-dir=value before spawning codex", () => {
+    expect(stripWorkspaceOverrideArgs(["--add-dir=F:/L22/development", "--model", "o3"]))
+      .toEqual(["--model", "o3"]);
+  });
+});
+
 describe("CLI: buildCodexArgs", () => {
   const PROXY = "ws://127.0.0.1:4501";
   const BRIDGE = ["--enable", "tui_app_server", "--remote", PROXY];
@@ -242,5 +270,62 @@ describe("CLI: buildCodexArgs", () => {
     const r = buildCodexArgs(["a"], PROXY);
     expect(r.fullArgs).toEqual(["a"]);
     expect(r.injectedBridgeFlags).toBe(false);
+  });
+});
+
+describe("CLI: slots", () => {
+  test("collectSlotStates lists running slots in one workspace", async () => {
+    const root = mkdtempSync(join(tmpdir(), "agentbridge-slots-test-"));
+    try {
+      const slotDir = join(root, "instances", "workspace-a", "alpha");
+      mkdirSync(slotDir, { recursive: true });
+      writeFileSync(join(slotDir, "daemon.pid"), "123\n", "utf-8");
+      writeFileSync(join(slotDir, "status.json"), JSON.stringify({
+        slot: "alpha",
+        proxyUrl: "ws://127.0.0.1:12345",
+        pid: 123,
+      }), "utf-8");
+
+      const rows = await collectSlotStates({
+        stateRoot: root,
+        workspaceHash: "workspace-a",
+        isAlive: (pid) => pid === 123,
+      });
+
+      expect(rows).toHaveLength(1);
+      expect(rows[0].slot).toBe("alpha");
+      expect(rows[0].daemonAlive).toBe(true);
+      expect(rows[0].proxyUrl).toBe("ws://127.0.0.1:12345");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("collectSlotStates hides stopped slots unless includeStopped is set", async () => {
+    const root = mkdtempSync(join(tmpdir(), "agentbridge-slots-test-"));
+    try {
+      const slotDir = join(root, "instances", "workspace-a", "stale");
+      mkdirSync(slotDir, { recursive: true });
+      writeFileSync(join(slotDir, "daemon.pid"), "456\n", "utf-8");
+
+      const hidden = await collectSlotStates({
+        stateRoot: root,
+        workspaceHash: "workspace-a",
+        isAlive: () => false,
+      });
+      const visible = await collectSlotStates({
+        stateRoot: root,
+        workspaceHash: "workspace-a",
+        includeStopped: true,
+        isAlive: () => false,
+      });
+
+      expect(hidden).toEqual([]);
+      expect(visible).toHaveLength(1);
+      expect(visible[0].slot).toBe("stale");
+      expect(visible[0].daemonAlive).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

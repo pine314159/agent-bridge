@@ -13670,16 +13670,26 @@ import { join } from "path";
 import { homedir, platform } from "os";
 
 class StateDirResolver {
+  rootDir;
+  workspaceHash;
+  slot;
   stateDir;
-  constructor(envOverride) {
+  constructor(envOverride, instanceScope) {
     const override = envOverride ?? process.env.AGENTBRIDGE_STATE_DIR;
     if (override) {
-      this.stateDir = override;
+      this.rootDir = override;
     } else if (platform() === "darwin") {
-      this.stateDir = join(homedir(), "Library", "Application Support", "AgentBridge");
+      this.rootDir = join(homedir(), "Library", "Application Support", "AgentBridge");
     } else {
       const xdgState = process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
-      this.stateDir = join(xdgState, "agentbridge");
+      this.rootDir = join(xdgState, "agentbridge");
+    }
+    this.workspaceHash = instanceScope?.workspaceHash;
+    this.slot = instanceScope?.slot;
+    if (instanceScope) {
+      this.stateDir = join(this.rootDir, "instances", instanceScope.workspaceHash, instanceScope.slot);
+    } else {
+      this.stateDir = this.rootDir;
     }
   }
   ensure() {
@@ -14186,17 +14196,35 @@ class DaemonClient extends EventEmitter2 {
 // src/daemon-lifecycle.ts
 import { spawn, execFileSync } from "child_process";
 import { existsSync as existsSync2, readFileSync, unlinkSync, writeFileSync, openSync, closeSync, constants } from "fs";
+import { platform as platform2 } from "os";
 import { fileURLToPath } from "url";
-var DAEMON_ENTRY = process.env.AGENTBRIDGE_DAEMON_ENTRY ?? "./daemon.ts";
-var DAEMON_PATH = fileURLToPath(new URL(DAEMON_ENTRY, import.meta.url));
+var DAEMON_PATH = resolveDaemonPath();
+function resolveDaemonPath() {
+  if (process.env.AGENTBRIDGE_DAEMON_ENTRY) {
+    return fileURLToPath(new URL(process.env.AGENTBRIDGE_DAEMON_ENTRY, import.meta.url));
+  }
+  for (const candidate of [
+    "./daemon.ts",
+    "./daemon.js",
+    "../plugins/agentbridge/server/daemon.js"
+  ]) {
+    const path = fileURLToPath(new URL(candidate, import.meta.url));
+    if (existsSync2(path)) {
+      return path;
+    }
+  }
+  return fileURLToPath(new URL("./daemon.ts", import.meta.url));
+}
 
 class DaemonLifecycle {
   stateDir;
   controlPort;
+  daemonEnv;
   log;
   constructor(opts) {
     this.stateDir = opts.stateDir;
     this.controlPort = opts.controlPort;
+    this.daemonEnv = opts.daemonEnv;
     this.log = opts.log;
   }
   get healthUrl() {
@@ -14332,8 +14360,9 @@ class DaemonLifecycle {
       cwd: process.cwd(),
       env: {
         ...process.env,
+        ...this.daemonEnv,
         AGENTBRIDGE_CONTROL_PORT: String(this.controlPort),
-        AGENTBRIDGE_STATE_DIR: this.stateDir.dir
+        AGENTBRIDGE_STATE_DIR: this.stateDir.rootDir
       },
       detached: true,
       stdio: "ignore"
@@ -14422,12 +14451,8 @@ class DaemonLifecycle {
     return true;
   }
   isDaemonProcess(pid) {
-    try {
-      const cmd = execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf-8" }).trim();
-      return cmd.includes("daemon") && (cmd.includes("agentbridge") || cmd.includes("agent_bridge"));
-    } catch {
-      return false;
-    }
+    const cmd = getProcessCommand(pid);
+    return cmd.includes("daemon") && (cmd.includes("agentbridge") || cmd.includes("agent_bridge") || cmd.includes("agent-bridge"));
   }
   cleanup() {
     this.removePidFile();
@@ -14443,6 +14468,23 @@ function isProcessAlive(pid) {
     return false;
   }
 }
+function getProcessCommand(pid) {
+  try {
+    if (platform2() === "win32") {
+      const script = `(Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}").CommandLine`;
+      return execFileSync("powershell.exe", ["-NoProfile", "-Command", script], { encoding: "utf-8" }).trim();
+    }
+    return execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf-8" }).trim();
+  } catch {
+    return "";
+  }
+}
+
+// src/instance-context.ts
+import { createHash } from "crypto";
+import { existsSync as existsSync5 } from "fs";
+import { dirname, resolve } from "path";
+import { platform as platform3 } from "os";
 
 // src/config-service.ts
 import { readFileSync as readFileSync2, writeFileSync as writeFileSync2, mkdirSync as mkdirSync2, existsSync as existsSync3 } from "fs";
@@ -14539,6 +14581,294 @@ class ConfigService {
   }
 }
 
+// src/port-allocator.ts
+import { existsSync as existsSync4, readFileSync as readFileSync3, writeFileSync as writeFileSync3 } from "fs";
+import { request } from "http";
+import { createServer } from "net";
+var DEFAULT_MIN_PORT = 46000;
+var DEFAULT_MAX_PORT = 59999;
+var PORT_GROUP_SIZE = 3;
+async function allocatePorts(options) {
+  const statusPorts = readStatusPorts(options.stateDir);
+  if (statusPorts && statusPorts.instanceKey === options.instanceKey) {
+    if (await isInstanceHealthy(statusPorts.controlPort, options.instanceKey)) {
+      persistPorts(options.stateDir, options.instanceKey, statusPorts);
+      return statusPorts;
+    }
+  }
+  const persisted = readPersistedPorts(options.stateDir);
+  if (persisted && persisted.instanceKey === options.instanceKey) {
+    if (await canUsePortGroup(persisted, options.instanceKey)) {
+      return persisted;
+    }
+  }
+  const preferred = options.preferredPorts;
+  if (preferred && await arePortsAvailable(preferred)) {
+    persistPorts(options.stateDir, options.instanceKey, preferred);
+    return preferred;
+  }
+  const allocated = await probePortGroups(options);
+  persistPorts(options.stateDir, options.instanceKey, allocated);
+  return allocated;
+}
+function deriveBasePort(instanceKey, minPort = DEFAULT_MIN_PORT, maxPort = DEFAULT_MAX_PORT) {
+  const groupCount = Math.floor((maxPort - minPort + 1) / PORT_GROUP_SIZE);
+  const hashPrefix = instanceKey.replace(/[^a-fA-F0-9]/g, "").slice(0, 8) || "0";
+  const offset = Number.parseInt(hashPrefix, 16) % groupCount;
+  return minPort + offset * PORT_GROUP_SIZE;
+}
+function readPersistedPorts(stateDir) {
+  try {
+    if (!existsSync4(stateDir.portsFile))
+      return null;
+    const raw = JSON.parse(readFileSync3(stateDir.portsFile, "utf-8"));
+    if (!isValidPort(raw.appPort) || !isValidPort(raw.proxyPort) || !isValidPort(raw.controlPort)) {
+      return null;
+    }
+    return {
+      instanceKey: typeof raw.instanceKey === "string" ? raw.instanceKey : undefined,
+      appPort: raw.appPort,
+      proxyPort: raw.proxyPort,
+      controlPort: raw.controlPort
+    };
+  } catch {
+    return null;
+  }
+}
+function persistPorts(stateDir, instanceKey, ports) {
+  stateDir.ensure();
+  writeFileSync3(stateDir.portsFile, JSON.stringify({ instanceKey, ...ports }, null, 2) + `
+`, "utf-8");
+}
+async function canUsePortGroup(ports, instanceKey) {
+  if (await isInstanceHealthy(ports.controlPort, instanceKey))
+    return true;
+  return arePortsAvailable(ports);
+}
+async function probePortGroups(options) {
+  const minPort = options.minPort ?? DEFAULT_MIN_PORT;
+  const maxPort = options.maxPort ?? DEFAULT_MAX_PORT;
+  const groupCount = Math.floor((maxPort - minPort + 1) / PORT_GROUP_SIZE);
+  const start = deriveBasePort(options.instanceKey, minPort, maxPort);
+  for (let i = 0;i < groupCount; i++) {
+    const base = minPort + ((start - minPort) / PORT_GROUP_SIZE + i) % groupCount * PORT_GROUP_SIZE;
+    const ports = { appPort: base, proxyPort: base + 1, controlPort: base + 2 };
+    if (await arePortsAvailable(ports)) {
+      return ports;
+    }
+  }
+  throw new Error(`No available AgentBridge port group for slot "${options.slot}" in range ${minPort}-${maxPort}`);
+}
+async function arePortsAvailable(ports) {
+  const checks3 = await Promise.all([
+    isPortAvailable(ports.appPort),
+    isPortAvailable(ports.proxyPort),
+    isPortAvailable(ports.controlPort)
+  ]);
+  return checks3.every(Boolean);
+}
+function isPortAvailable(port) {
+  return new Promise((resolve) => {
+    const server = createServer();
+    server.once("error", () => resolve(false));
+    server.once("listening", () => {
+      server.close(() => resolve(true));
+    });
+    server.listen(port, "127.0.0.1");
+  });
+}
+async function isInstanceHealthy(controlPort, instanceKey) {
+  return new Promise((resolve) => {
+    const req = request({
+      hostname: "127.0.0.1",
+      port: controlPort,
+      path: "/healthz",
+      method: "GET",
+      timeout: 500
+    }, (res) => {
+      if (res.statusCode !== 200) {
+        res.resume();
+        resolve(false);
+        return;
+      }
+      let body = "";
+      res.setEncoding("utf-8");
+      res.on("data", (chunk) => {
+        body += chunk;
+        if (body.length > 16384) {
+          req.destroy();
+          resolve(false);
+        }
+      });
+      res.on("end", () => {
+        try {
+          const parsed = JSON.parse(body);
+          resolve(parsed.instanceKey === instanceKey);
+        } catch {
+          resolve(false);
+        }
+      });
+    });
+    req.on("timeout", () => {
+      req.destroy();
+      resolve(false);
+    });
+    req.on("error", () => resolve(false));
+    req.end();
+  });
+}
+function isValidPort(value) {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 65535;
+}
+function readStatusPorts(stateDir) {
+  try {
+    if (!existsSync4(stateDir.statusFile))
+      return null;
+    const raw = JSON.parse(readFileSync3(stateDir.statusFile, "utf-8"));
+    if (!isValidPort(raw.appPort) || !isValidPort(raw.proxyPort) || !isValidPort(raw.controlPort)) {
+      return null;
+    }
+    return {
+      instanceKey: typeof raw.instanceKey === "string" ? raw.instanceKey : undefined,
+      appPort: raw.appPort,
+      proxyPort: raw.proxyPort,
+      controlPort: raw.controlPort,
+      pid: typeof raw.pid === "number" ? raw.pid : undefined
+    };
+  } catch {
+    return null;
+  }
+}
+
+// src/instance-context.ts
+var DEFAULT_SLOT = "default";
+var SLOT_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+var GLOBAL_SLOT_NAMESPACE = "global";
+async function resolveInstanceContext(options = {}) {
+  const env = options.env ?? process.env;
+  const cwd = resolve(options.cwd ?? process.cwd());
+  const parsed = parseSlotArg(options.args ?? []);
+  const slot = env.AGENTBRIDGE_SLOT ?? parsed.slot;
+  validateSlot(slot);
+  const workspaceKey = normalizeWorkspaceKey(env.AGENTBRIDGE_WORKSPACE_KEY ?? resolveWorkspace(cwd));
+  const workspaceHash = env.AGENTBRIDGE_WORKSPACE_HASH ?? resolveSlotNamespaceHash();
+  const instanceKey = env.AGENTBRIDGE_INSTANCE_KEY ?? stableHash(slot);
+  const stateDir = new StateDirResolver(env.AGENTBRIDGE_STATE_DIR, { workspaceHash, slot });
+  const config2 = new ConfigService(workspaceKey).loadOrDefault();
+  const preferredPorts = getPreferredPorts(env, slot, config2.codex);
+  const ports = await allocatePorts({ instanceKey, slot, stateDir, preferredPorts });
+  const usedLegacyPorts = slot === DEFAULT_SLOT && !hasExplicitPorts(env) && !!preferredPorts && ports.appPort === preferredPorts.appPort && ports.proxyPort === preferredPorts.proxyPort && ports.controlPort === preferredPorts.controlPort;
+  return {
+    workspaceKey,
+    workspaceHash,
+    slot,
+    instanceKey,
+    stateDir,
+    appPort: ports.appPort,
+    proxyPort: ports.proxyPort,
+    controlPort: ports.controlPort,
+    logPrefix: `[agentbridge:${slot}]`,
+    usedLegacyPorts,
+    env: {
+      ...env,
+      AGENTBRIDGE_SLOT: slot,
+      AGENTBRIDGE_WORKSPACE_KEY: workspaceKey,
+      AGENTBRIDGE_WORKSPACE_HASH: workspaceHash,
+      AGENTBRIDGE_INSTANCE_KEY: instanceKey,
+      AGENTBRIDGE_STATE_DIR: stateDir.rootDir,
+      CODEX_WS_PORT: String(ports.appPort),
+      CODEX_PROXY_PORT: String(ports.proxyPort),
+      AGENTBRIDGE_CONTROL_PORT: String(ports.controlPort)
+    }
+  };
+}
+function parseSlotArg(args) {
+  const restArgs = [];
+  let slot = DEFAULT_SLOT;
+  for (let i = 0;i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--slot") {
+      const value = args[i + 1];
+      if (!value || value.startsWith("-")) {
+        throw new Error(slotError("Slot value is required after --slot."));
+      }
+      validateSlot(value);
+      slot = value;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--slot=")) {
+      const value = arg.slice("--slot=".length);
+      validateSlot(value);
+      slot = value;
+      continue;
+    }
+    restArgs.push(arg);
+  }
+  return { slot, restArgs };
+}
+function validateSlot(slot) {
+  if (!SLOT_PATTERN.test(slot)) {
+    throw new Error(slotError(`Invalid slot "${slot}".`));
+  }
+}
+function resolveWorkspace(cwd) {
+  let current = normalizeWorkspaceKey(cwd);
+  while (true) {
+    if (existsSync5(resolve(current, ".git"))) {
+      return current;
+    }
+    const parent = dirname(current);
+    if (parent === current) {
+      return normalizeWorkspaceKey(cwd);
+    }
+    current = parent;
+  }
+}
+function normalizeWorkspaceKey(workspacePath) {
+  const normalized = resolve(workspacePath);
+  if (platform3() !== "win32") {
+    return normalized;
+  }
+  return normalized.replaceAll("/", "\\").toLowerCase();
+}
+function stableHash(value) {
+  return createHash("sha256").update(value).digest("hex").slice(0, 16);
+}
+function getPreferredPorts(env, slot, codexConfig) {
+  if (hasExplicitPorts(env)) {
+    return {
+      appPort: parsePort(env.CODEX_WS_PORT, "CODEX_WS_PORT"),
+      proxyPort: parsePort(env.CODEX_PROXY_PORT, "CODEX_PROXY_PORT"),
+      controlPort: parsePort(env.AGENTBRIDGE_CONTROL_PORT, "AGENTBRIDGE_CONTROL_PORT")
+    };
+  }
+  if (slot === DEFAULT_SLOT) {
+    return {
+      appPort: codexConfig.appPort,
+      proxyPort: codexConfig.proxyPort,
+      controlPort: 4502
+    };
+  }
+  return;
+}
+function hasExplicitPorts(env) {
+  return !!(env.CODEX_WS_PORT && env.CODEX_PROXY_PORT && env.AGENTBRIDGE_CONTROL_PORT);
+}
+function parsePort(value, name) {
+  const port = Number.parseInt(value ?? "", 10);
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+    throw new Error(`Invalid ${name}: ${value}`);
+  }
+  return port;
+}
+function slotError(message) {
+  return `${message} Slot names must be 1-64 characters and may only contain letters, numbers, '.', '_' and '-'.`;
+}
+function resolveSlotNamespaceHash() {
+  return GLOBAL_SLOT_NAMESPACE;
+}
+
 // src/bridge-disabled-state.ts
 function disabledReplyError(reason) {
   switch (reason) {
@@ -14556,12 +14886,16 @@ function disabledReplyError(reason) {
 }
 
 // src/bridge.ts
-var stateDir = new StateDirResolver;
+var instanceContext = await resolveInstanceContext({ env: process.env });
+var stateDir = instanceContext.stateDir;
 stateDir.ensure();
-var configService = new ConfigService;
-var config2 = configService.loadOrDefault();
-var CONTROL_PORT = parseInt(process.env.AGENTBRIDGE_CONTROL_PORT ?? "4502", 10);
-var daemonLifecycle = new DaemonLifecycle({ stateDir, controlPort: CONTROL_PORT, log });
+var CONTROL_PORT = instanceContext.controlPort;
+var daemonLifecycle = new DaemonLifecycle({
+  stateDir,
+  controlPort: CONTROL_PORT,
+  daemonEnv: instanceContext.env,
+  log
+});
 var CONTROL_WS_URL = daemonLifecycle.controlWsUrl;
 var claude = new ClaudeAdapter(stateDir.logFile);
 var daemonClient = new DaemonClient(CONTROL_WS_URL);
@@ -14596,7 +14930,7 @@ daemonClient.on("codexMessage", (message) => {
   claude.pushNotification(message);
 });
 daemonClient.on("status", (status) => {
-  log(`Daemon status: ready=${status.bridgeReady} tui=${status.tuiConnected} thread=${status.threadId ?? "none"} queued=${status.queuedMessageCount}`);
+  log(`Daemon status: slot=${status.slot} ready=${status.bridgeReady} tui=${status.tuiConnected} thread=${status.threadId ?? "none"} queued=${status.queuedMessageCount}`);
   if (!hasSeenTuiConnect && status.tuiConnected && !previousTuiConnected) {
     hasSeenTuiConnect = true;
     log("First TUI connect detected \u2014 sending kickoff message to Claude");
@@ -14675,7 +15009,7 @@ async function connectToDaemon(isReconnect = false) {
     daemonClient.attachClaude();
     daemonDisabledReason = null;
     if (!isReconnect) {
-      claude.pushNotification(systemMessage("system_bridge_ready", "\u2705 AgentBridge bridge is ready. Daemon connected. Start Codex in another terminal with: agentbridge codex"));
+      claude.pushNotification(systemMessage("system_bridge_ready", `\u2705 AgentBridge bridge is ready for slot ${instanceContext.slot}. Daemon connected. Start Codex in another terminal with: agentbridge codex --slot ${instanceContext.slot}`));
     }
   } catch (err) {
     log(`Failed to connect to daemon: ${err.message}`);
@@ -14718,7 +15052,7 @@ function reconnectToDaemon() {
         if (attempt > 0) {
           log(`Reconnect attempt ${attempt + 1}, waiting ${delayMs}ms...`);
         }
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        await new Promise((resolve2) => setTimeout(resolve2, delayMs));
         if (shuttingDown)
           return;
         if (await notifyIfDaemonKilled("Daemon was intentionally killed during reconnect backoff \u2014 not reconnecting")) {
@@ -14881,7 +15215,7 @@ process.on("unhandledRejection", (reason) => {
   log(`UNHANDLED REJECTION: ${reason?.stack ?? reason}`);
 });
 function log(msg) {
-  const line = `[${new Date().toISOString()}] [AgentBridgeFrontend] ${msg}
+  const line = `[${new Date().toISOString()}] [AgentBridgeFrontend:${instanceContext.slot}] ${msg}
 `;
   process.stderr.write(line);
   try {

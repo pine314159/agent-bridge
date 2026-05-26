@@ -30,6 +30,17 @@ describe("StateDirResolver", () => {
     expect(resolver.logFile).toBe(join(tempDir, "agentbridge.log"));
   });
 
+  test("scopes file paths under instance directory when instance scope is provided", () => {
+    const resolver = new StateDirResolver(tempDir, { workspaceHash: "workspace123", slot: "alpha" });
+    const instanceDir = join(tempDir, "instances", "workspace123", "alpha");
+
+    expect(resolver.rootDir).toBe(tempDir);
+    expect(resolver.dir).toBe(instanceDir);
+    expect(resolver.pidFile).toBe(join(instanceDir, "daemon.pid"));
+    expect(resolver.statusFile).toBe(join(instanceDir, "status.json"));
+    expect(resolver.killedFile).toBe(join(instanceDir, "killed"));
+  });
+
   test("ensure() creates directory if it does not exist", () => {
     const nested = join(tempDir, "nested", "state");
     const resolver = new StateDirResolver(nested);

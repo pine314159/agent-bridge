@@ -160,6 +160,9 @@ describe("DaemonClient", () => {
         ws.send(JSON.stringify({
           type: "status",
           status: {
+            slot: "default",
+            workspaceKey: "/tmp/project",
+            instanceKey: "instance",
             bridgeReady: true,
             tuiConnected: false,
             threadId: null,
@@ -270,6 +273,9 @@ describe("DaemonClient", () => {
     sendToClient({
       type: "status",
       status: {
+        slot: "default",
+        workspaceKey: "/tmp/project",
+        instanceKey: "instance",
         bridgeReady: true,
         tuiConnected: false,
         threadId: null,

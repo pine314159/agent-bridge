@@ -1,34 +1,151 @@
-import { execFileSync } from "node:child_process";
-import { readFileSync, unlinkSync } from "node:fs";
+import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { DaemonLifecycle, getProcessCommand, isProcessAlive } from "../daemon-lifecycle";
+import { parseSlotArg, resolveInstanceContext } from "../instance-context";
 import { StateDirResolver } from "../state-dir";
-import { DaemonLifecycle, isProcessAlive } from "../daemon-lifecycle";
+import { collectSlotStates, type SlotState } from "./slots";
 
-export async function runKill() {
-  console.log("AgentBridge Kill — stopping daemon and managed Codex TUI\n");
+interface KillOptions {
+  allWorkspaces: boolean;
+  restArgs: string[];
+  slot: string;
+}
 
-  const stateDir = new StateDirResolver();
-  const controlPort = parseInt(process.env.AGENTBRIDGE_CONTROL_PORT ?? "4502", 10);
+export async function runKill(args: string[] = []) {
+  const options = parseKillOptions(args);
 
-  const lifecycle = new DaemonLifecycle({
-    stateDir,
-    controlPort,
+  if (options.allWorkspaces) {
+    const stateRoot = new StateDirResolver(process.env.AGENTBRIDGE_STATE_DIR).rootDir;
+    const stopped = await killSlotsAcrossWorkspaces(options.slot, stateRoot);
+    if (stopped === 0) {
+      console.log(`\nNo running AgentBridge daemon or managed Codex TUI found for slot ${options.slot} in any workspace.`);
+    }
+    return;
+  }
+
+  const context = await resolveInstanceContext({ args: options.restArgs, env: process.env });
+
+  console.log(`AgentBridge Kill — stopping daemon and managed Codex TUI for slot ${context.slot}\n`);
+
+  const killed = await killOneSlot({
+    stateDir: context.stateDir,
+    controlPort: context.controlPort,
+    daemonEnv: context.env,
     log: (msg) => console.log(`  ${msg}`),
+  });
+
+  if (killed) {
+    console.log("\nAgentBridge stopped.");
+    console.log(`Please restart Claude Code (\`agentbridge claude --slot ${context.slot}\`), switch to a new conversation, or run \`/resume\` to fully disconnect.`);
+  } else {
+    console.log("\nNo running AgentBridge daemon or managed Codex TUI found.");
+    console.log("Stale state files cleaned up (if any).");
+
+    const matchingSlots = await collectSlotStates({
+      stateRoot: context.stateDir.rootDir,
+      includeStopped: false,
+    });
+    if (matchingSlots.some((slot) => slot.slot === context.slot)) {
+      console.log(`\nSlot ${context.slot} is running in another workspace/hash. Run:`);
+      console.log(`  abg kill --slot ${context.slot} --all`);
+    }
+  }
+}
+
+function parseKillOptions(args: string[]): KillOptions {
+  const restArgs: string[] = [];
+  let allWorkspaces = false;
+
+  for (const arg of args) {
+    if (arg === "--all" || arg === "-a") {
+      allWorkspaces = true;
+      continue;
+    }
+    if (arg === "--help" || arg === "-h") {
+      printKillHelp();
+      process.exit(0);
+    }
+    restArgs.push(arg);
+  }
+
+  const parsed = parseSlotArg(restArgs);
+  return { allWorkspaces, restArgs, slot: parsed.slot };
+}
+
+function printKillHelp() {
+  console.log(`
+Usage:
+  agentbridge kill [--slot <name>] [--all]
+  abg kill [--slot <name>] [--all]
+
+Options:
+  --slot <name>  Select AgentBridge slot (default: default)
+  --all, -a      Stop matching slot across all workspace hashes
+`.trim());
+}
+
+async function killSlotsAcrossWorkspaces(slot: string, stateRoot: string): Promise<number> {
+  console.log(`AgentBridge Kill — stopping slot ${slot} across all workspaces\n`);
+
+  const matchingSlots = (await collectSlotStates({ stateRoot, includeStopped: false }))
+    .filter((state) => state.slot === slot);
+  if (matchingSlots.length === 0) {
+    return 0;
+  }
+
+  let stopped = 0;
+  for (const state of matchingSlots) {
+    console.log(`Workspace ${state.workspaceHash}, slot ${state.slot}:`);
+    const stateDir = new StateDirResolver(stateRoot, { workspaceHash: state.workspaceHash, slot: state.slot });
+    restoreDiscoveredPidFiles(stateDir, state);
+    const killed = await killOneSlot({
+      stateDir,
+      controlPort: state.controlPort ?? 0,
+      log: (msg) => console.log(`  ${msg}`),
+    });
+    if (killed) stopped += 1;
+    console.log("");
+  }
+
+  if (stopped > 0) {
+    console.log(`AgentBridge stopped ${stopped} slot instance${stopped === 1 ? "" : "s"}.`);
+  }
+  return stopped;
+}
+
+function restoreDiscoveredPidFiles(stateDir: StateDirResolver, state: SlotState) {
+  stateDir.ensure();
+  if (state.daemonPid !== null) {
+    try {
+      writeFileSync(stateDir.pidFile, `${state.daemonPid}\n`, "utf-8");
+    } catch {}
+  }
+  if (state.tuiPid !== null) {
+    try {
+      writeFileSync(stateDir.tuiPidFile, `${state.tuiPid}\n`, "utf-8");
+    } catch {}
+  }
+}
+
+async function killOneSlot(options: {
+  stateDir: StateDirResolver;
+  controlPort: number;
+  daemonEnv?: NodeJS.ProcessEnv;
+  log: (msg: string) => void;
+}): Promise<boolean> {
+  const lifecycle = new DaemonLifecycle({
+    stateDir: options.stateDir,
+    controlPort: options.controlPort,
+    daemonEnv: options.daemonEnv,
+    log: options.log,
   });
 
   // Mark the daemon as intentionally stopped before terminating the process.
   // This closes the reconnect race where the frontend sees the disconnect
   // before the sentinel is written and relaunches the daemon.
   lifecycle.markKilled();
-  const tuiKilled = await killManagedCodexTui(stateDir, (msg) => console.log(`  ${msg}`));
+  const tuiKilled = await killManagedCodexTui(options.stateDir, options.log);
   const killed = await lifecycle.kill();
-
-  if (killed || tuiKilled) {
-    console.log("\nAgentBridge stopped.");
-    console.log("Please restart Claude Code (`agentbridge claude`), switch to a new conversation, or run `/resume` to fully disconnect.");
-  } else {
-    console.log("\nNo running AgentBridge daemon or managed Codex TUI found.");
-    console.log("Stale state files cleaned up (if any).");
-  }
+  return killed || tuiKilled;
 }
 
 async function killManagedCodexTui(
@@ -100,15 +217,11 @@ function removeTuiPidFile(stateDir: StateDirResolver) {
 }
 
 function isManagedCodexTuiProcess(pid: number): boolean {
-  try {
-    const cmd = execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf-8" }).trim();
-    return (
-      cmd.includes("codex")
-      && cmd.includes("--enable")
-      && cmd.includes("tui_app_server")
-      && cmd.includes("--remote")
-    );
-  } catch {
-    return false;
-  }
+  const cmd = getProcessCommand(pid);
+  return (
+    cmd.includes("codex")
+    && cmd.includes("--enable")
+    && cmd.includes("tui_app_server")
+    && cmd.includes("--remote")
+  );
 }

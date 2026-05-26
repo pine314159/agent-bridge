@@ -4,8 +4,7 @@ import { appendFileSync } from "node:fs";
 import { ClaudeAdapter } from "./claude-adapter";
 import { DaemonClient } from "./daemon-client";
 import { DaemonLifecycle } from "./daemon-lifecycle";
-import { StateDirResolver } from "./state-dir";
-import { ConfigService } from "./config-service";
+import { resolveInstanceContext } from "./instance-context";
 import { disabledReplyError, type BridgeDisabledReason } from "./bridge-disabled-state";
 import {
   CLOSE_CODE_EVICTED_STALE,
@@ -13,13 +12,17 @@ import {
 } from "./control-protocol";
 import type { BridgeMessage } from "./types";
 
-const stateDir = new StateDirResolver();
+const instanceContext = await resolveInstanceContext({ env: process.env });
+const stateDir = instanceContext.stateDir;
 stateDir.ensure();
-const configService = new ConfigService();
-const config = configService.loadOrDefault();
 
-const CONTROL_PORT = parseInt(process.env.AGENTBRIDGE_CONTROL_PORT ?? "4502", 10);
-const daemonLifecycle = new DaemonLifecycle({ stateDir, controlPort: CONTROL_PORT, log });
+const CONTROL_PORT = instanceContext.controlPort;
+const daemonLifecycle = new DaemonLifecycle({
+  stateDir,
+  controlPort: CONTROL_PORT,
+  daemonEnv: instanceContext.env,
+  log,
+});
 const CONTROL_WS_URL = daemonLifecycle.controlWsUrl;
 
 const claude = new ClaudeAdapter(stateDir.logFile);
@@ -67,7 +70,7 @@ daemonClient.on("codexMessage", (message) => {
 
 daemonClient.on("status", (status) => {
   log(
-    `Daemon status: ready=${status.bridgeReady} tui=${status.tuiConnected} thread=${status.threadId ?? "none"} queued=${status.queuedMessageCount}`,
+    `Daemon status: slot=${status.slot} ready=${status.bridgeReady} tui=${status.tuiConnected} thread=${status.threadId ?? "none"} queued=${status.queuedMessageCount}`,
   );
 
   // Kickoff message on first TUI connect transition (not reconnects)
@@ -171,7 +174,7 @@ async function connectToDaemon(isReconnect = false) {
     if (!isReconnect) {
       void claude.pushNotification(systemMessage(
         "system_bridge_ready",
-        "✅ AgentBridge bridge is ready. Daemon connected. Start Codex in another terminal with: agentbridge codex",
+        `✅ AgentBridge bridge is ready for slot ${instanceContext.slot}. Daemon connected. Start Codex in another terminal with: agentbridge codex --slot ${instanceContext.slot}`,
       ));
     }
   } catch (err: any) {
@@ -442,7 +445,7 @@ process.on("unhandledRejection", (reason: any) => {
 });
 
 function log(msg: string) {
-  const line = `[${new Date().toISOString()}] [AgentBridgeFrontend] ${msg}\n`;
+  const line = `[${new Date().toISOString()}] [AgentBridgeFrontend:${instanceContext.slot}] ${msg}\n`;
   process.stderr.write(line);
   try {
     appendFileSync(stateDir.logFile, line);

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:net";
 import { fileURLToPath } from "node:url";
+import { stableHash } from "./instance-context";
 
 const CLI_PATH = fileURLToPath(new URL("./cli.ts", import.meta.url));
 const BRIDGE_PATH = fileURLToPath(new URL("./bridge.ts", import.meta.url));
@@ -111,6 +112,8 @@ class CliE2EHarness {
     writeExecutable(join(binDir, "codex"), buildShimScript("codex"));
 
     const configProxyPort = options.configProxyPort ?? 45991;
+    const workspaceHash = stableHash(projectDir);
+    const instanceKey = stableHash(`${projectDir}::default`);
     mkdirSync(join(projectDir, ".agentbridge"), { recursive: true });
     writeFileSync(
       join(projectDir, ".agentbridge", "config.json"),
@@ -136,6 +139,10 @@ class CliE2EHarness {
       ...process.env,
       PATH: `${binDir}:${process.env.PATH ?? ""}`,
       AGENTBRIDGE_STATE_DIR: stateDir,
+      AGENTBRIDGE_SLOT: "default",
+      AGENTBRIDGE_WORKSPACE_KEY: projectDir,
+      AGENTBRIDGE_WORKSPACE_HASH: workspaceHash,
+      AGENTBRIDGE_INSTANCE_KEY: instanceKey,
       AGENTBRIDGE_CONTROL_PORT: String(controlPort),
       AGENTBRIDGE_DAEMON_ENTRY: fakeDaemonPath,
       AGENTBRIDGE_MODE: "pull",
@@ -246,7 +253,7 @@ class CliE2EHarness {
   }
 
   readPid(): number | null {
-    const pidPath = join(this.stateDir, "daemon.pid");
+    const pidPath = join(this.instanceStateDir(), "daemon.pid");
     if (!existsSync(pidPath)) {
       return null;
     }
@@ -256,7 +263,7 @@ class CliE2EHarness {
   }
 
   readStatus(): Record<string, unknown> | null {
-    const statusPath = join(this.stateDir, "status.json");
+    const statusPath = join(this.instanceStateDir(), "status.json");
     if (!existsSync(statusPath)) {
       return null;
     }
@@ -264,7 +271,7 @@ class CliE2EHarness {
   }
 
   readTuiPid(): number | null {
-    const pidPath = join(this.stateDir, "codex-tui.pid");
+    const pidPath = join(this.instanceStateDir(), "codex-tui.pid");
     if (!existsSync(pidPath)) {
       return null;
     }
@@ -301,6 +308,10 @@ class CliE2EHarness {
     }
 
     rmSync(this.rootDir, { recursive: true, force: true });
+  }
+
+  instanceStateDir(slot = "default"): string {
+    return join(this.stateDir, "instances", stableHash(this.projectDir), slot);
   }
 
   private async releaseDaemonPortReservations(): Promise<void> {
@@ -396,12 +407,12 @@ describe("E2E: CLI surface", () => {
 
   test("agentbridge claude clears killed sentinel before launching Claude Code", async () => {
     await withHarness(async (harness) => {
-      writeFileSync(join(harness.stateDir, "killed"), `${Date.now()}\n`, "utf-8");
+      writeFileSync(join(harness.instanceStateDir(), "killed"), `${Date.now()}\n`, "utf-8");
 
       const result = await harness.runCli(["claude", "--resume"]);
 
       expect(result.code).toBe(0);
-      expect(existsSync(join(harness.stateDir, "killed"))).toBe(false);
+      expect(existsSync(join(harness.instanceStateDir(), "killed"))).toBe(false);
     });
   });
 
@@ -534,10 +545,10 @@ describe("E2E: CLI surface", () => {
       await waitFor(() => (pid ? !isProcessAlive(pid) : true), 60, 50);
       await waitFor(() => (tuiPid ? !isProcessAlive(tuiPid) : true), 60, 50);
       await waitFor(() => codexProc.child.exitCode !== null, 60, 50);
-      expect(existsSync(join(harness.stateDir, "daemon.pid"))).toBe(false);
-      expect(existsSync(join(harness.stateDir, "codex-tui.pid"))).toBe(false);
-      expect(existsSync(join(harness.stateDir, "status.json"))).toBe(false);
-      expect(existsSync(join(harness.stateDir, "killed"))).toBe(true);
+      expect(existsSync(join(harness.instanceStateDir(), "daemon.pid"))).toBe(false);
+      expect(existsSync(join(harness.instanceStateDir(), "codex-tui.pid"))).toBe(false);
+      expect(existsSync(join(harness.instanceStateDir(), "status.json"))).toBe(false);
+      expect(existsSync(join(harness.instanceStateDir(), "killed"))).toBe(true);
     });
   }, 20000);
 
@@ -556,7 +567,7 @@ describe("E2E: CLI surface", () => {
       await sleep(1200);
       expect(bridge.child.exitCode).toBeNull();
       expect(harness.readLaunches()).toHaveLength(1);
-      expect(existsSync(join(harness.stateDir, "killed"))).toBe(true);
+      expect(existsSync(join(harness.instanceStateDir(), "killed"))).toBe(true);
     });
   }, 30000);
 
@@ -583,9 +594,9 @@ describe("E2E: CLI surface", () => {
       await waitFor(() => (pid ? !isProcessAlive(pid) : true), 60, 50);
       expect(existsSync(join(harness.projectDir, ".agentbridge", "config.json"))).toBe(true);
       expect(existsSync(join(harness.projectDir, ".agentbridge", "collaboration.md"))).toBe(false);
-      expect(existsSync(join(harness.stateDir, "daemon.pid"))).toBe(false);
-      expect(existsSync(join(harness.stateDir, "status.json"))).toBe(false);
-      expect(existsSync(join(harness.stateDir, "killed"))).toBe(true);
+      expect(existsSync(join(harness.instanceStateDir(), "daemon.pid"))).toBe(false);
+      expect(existsSync(join(harness.instanceStateDir(), "status.json"))).toBe(false);
+      expect(existsSync(join(harness.instanceStateDir(), "killed"))).toBe(true);
 
       const claudeRun = harness
         .readShimCalls("claude")
@@ -818,17 +829,23 @@ function buildFakeDaemonScript(): string {
 import { appendFileSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-const stateDir = process.env.AGENTBRIDGE_STATE_DIR;
+const stateRoot = process.env.AGENTBRIDGE_STATE_DIR;
+const slot = process.env.AGENTBRIDGE_SLOT ?? "default";
+const workspaceHash = process.env.AGENTBRIDGE_WORKSPACE_HASH;
+const workspaceKey = process.env.AGENTBRIDGE_WORKSPACE_KEY ?? process.cwd();
+const instanceKey = process.env.AGENTBRIDGE_INSTANCE_KEY ?? "fake-instance";
 const controlPort = Number.parseInt(process.env.AGENTBRIDGE_CONTROL_PORT ?? "4502", 10);
 const appPort = Number.parseInt(process.env.CODEX_WS_PORT ?? "4500", 10);
 const proxyPort = Number.parseInt(process.env.CODEX_PROXY_PORT ?? "4501", 10);
 const launchLog = process.env.AGENTBRIDGE_FAKE_DAEMON_LAUNCH_LOG;
 const delayMs = Number.parseInt(process.env.AGENTBRIDGE_FAKE_DAEMON_DELAY_MS ?? "0", 10);
 
-if (!stateDir || !launchLog) {
-  console.error("Fake daemon requires AGENTBRIDGE_STATE_DIR and AGENTBRIDGE_FAKE_DAEMON_LAUNCH_LOG");
+if (!stateRoot || !workspaceHash || !launchLog) {
+  console.error("Fake daemon requires AGENTBRIDGE_STATE_DIR, AGENTBRIDGE_WORKSPACE_HASH and AGENTBRIDGE_FAKE_DAEMON_LAUNCH_LOG");
   process.exit(1);
 }
+
+const stateDir = join(stateRoot, "instances", workspaceHash, slot);
 
 const pidFile = join(stateDir, "daemon.pid");
 const statusFile = join(stateDir, "status.json");
@@ -841,7 +858,7 @@ if (existsSync(killedFile)) {
 }
 
 mkdirSync(stateDir, { recursive: true });
-appendFileSync(launchLog, JSON.stringify({ pid: process.pid }) + "\\n", "utf-8");
+appendFileSync(launchLog, JSON.stringify({ pid: process.pid, slot, stateDir, controlPort, appPort, proxyPort }) + "\\n", "utf-8");
 
 if (delayMs > 0) {
   await Bun.sleep(delayMs);
@@ -851,6 +868,9 @@ writeFileSync(pidFile, \`\${process.pid}\\n\`, "utf-8");
 
 function currentStatus() {
   return {
+    slot,
+    workspaceKey,
+    instanceKey,
     bridgeReady: false,
     tuiConnected: false,
     threadId: null,
@@ -862,6 +882,10 @@ function currentStatus() {
 }
 
 writeFileSync(statusFile, JSON.stringify({
+  slot,
+  workspaceKey,
+  workspaceHash,
+  instanceKey,
   proxyUrl,
   appServerUrl,
   controlPort,
