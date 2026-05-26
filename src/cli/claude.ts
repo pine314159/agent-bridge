@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { resolve } from "node:path";
 import { MARKETPLACE_NAME, PLUGIN_NAME } from "../cli";
 import { DaemonLifecycle } from "../daemon-lifecycle";
-import { parseSlotArg, resolveInstanceContext } from "../instance-context";
+import { parseSlotArg, resolveInstanceContext, type InstanceContext } from "../instance-context";
 
 /** Flags that AgentBridge owns and will inject automatically. */
 const OWNED_FLAGS = ["--channels", "--dangerously-load-development-channels"];
@@ -25,6 +25,7 @@ export async function runClaude(args: string[]) {
   if (context.usedLegacyPorts) {
     console.error(`${context.logPrefix} Using legacy default ports for slot default.`);
   }
+  printLaunchSummary(context, "Claude");
 
   // Channel entry format: "server:<mcp-server-name>" for MCP-based channels,
   // or "plugin:<plugin>@<marketplace>" for plugin-based channels.
@@ -59,6 +60,15 @@ export async function runClaude(args: string[]) {
     console.error(`Error starting Claude Code: ${err.message}`);
     process.exit(1);
   });
+}
+
+export function printLaunchSummary(context: InstanceContext, clientName: string) {
+  console.log(`${context.logPrefix} ${clientName} terminal ready.`);
+  console.log(`${context.logPrefix} slot=${context.slot}`);
+  console.log(`${context.logPrefix} control=http://127.0.0.1:${context.controlPort}/healthz`);
+  console.log(`${context.logPrefix} proxy=ws://127.0.0.1:${context.proxyPort}`);
+  console.log(`${context.logPrefix} app=ws://127.0.0.1:${context.appPort}`);
+  console.log("");
 }
 
 export function resolveWorkspaceOverride(args: string[]): string | null {

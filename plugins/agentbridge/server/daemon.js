@@ -178,9 +178,7 @@ class CodexAdapter extends EventEmitter {
     this.intentionalDisconnect = false;
     await this.checkPorts();
     this.log(`Spawning codex app-server on ${this.appServerUrl}`);
-    this.proc = spawn("codex", ["app-server", "--listen", this.appServerUrl], {
-      stdio: ["pipe", "pipe", "pipe"]
-    });
+    this.proc = spawn("codex", ["app-server", "--listen", this.appServerUrl], buildCodexAppServerSpawnOptions());
     this.proc.on("error", (err) => this.emit("error", err));
     this.proc.on("exit", (code) => this.emit("exit", code));
     const stderrRl = createInterface({ input: this.proc.stderr });
@@ -1320,6 +1318,12 @@ class CodexAdapter extends EventEmitter {
     } catch {}
   }
 }
+function buildCodexAppServerSpawnOptions(platformName = process.platform) {
+  return {
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: platformName === "win32"
+  };
+}
 
 // src/message-filter.ts
 var MARKER_REGEX = /^\s*\[(IMPORTANT|STATUS|FYI)\]\s*/i;
@@ -1544,6 +1548,21 @@ function resolveDaemonPath() {
   }
   return fileURLToPath(new URL("./daemon.ts", import.meta.url));
 }
+function buildDaemonSpawnOptions(options) {
+  const platformName = options.platformName ?? platform2();
+  return {
+    cwd: options.cwd,
+    env: {
+      ...process.env,
+      ...options.env,
+      AGENTBRIDGE_CONTROL_PORT: String(options.controlPort),
+      AGENTBRIDGE_STATE_DIR: options.stateDirRoot
+    },
+    detached: true,
+    stdio: "ignore",
+    windowsHide: platformName === "win32"
+  };
+}
 
 class DaemonLifecycle {
   stateDir;
@@ -1685,17 +1704,12 @@ class DaemonLifecycle {
   launch() {
     this.stateDir.ensure();
     this.log(`Launching detached daemon on control port ${this.controlPort}`);
-    const daemonProc = spawn2(process.execPath, ["run", DAEMON_PATH], {
+    const daemonProc = spawn2(process.execPath, ["run", DAEMON_PATH], buildDaemonSpawnOptions({
       cwd: process.cwd(),
-      env: {
-        ...process.env,
-        ...this.daemonEnv,
-        AGENTBRIDGE_CONTROL_PORT: String(this.controlPort),
-        AGENTBRIDGE_STATE_DIR: this.stateDir.rootDir
-      },
-      detached: true,
-      stdio: "ignore"
-    });
+      env: this.daemonEnv ?? {},
+      stateDirRoot: this.stateDir.rootDir,
+      controlPort: this.controlPort
+    }));
     daemonProc.unref();
   }
   removeStalePidFile() {
@@ -2787,6 +2801,13 @@ function systemMessage(idPrefix, content) {
 function writePidFile() {
   daemonLifecycle.writePid();
 }
+function logStartupBanner() {
+  log("AgentBridge daemon terminal ready.");
+  log(`slot=${instanceContext.slot}`);
+  log(`control=http://127.0.0.1:${CONTROL_PORT}/healthz`);
+  log(`proxy=${codex.proxyUrl}`);
+  log(`app=${codex.appServerUrl}`);
+}
 function removePidFile() {
   daemonLifecycle.removePidFile();
 }
@@ -2863,5 +2884,6 @@ if (daemonLifecycle.wasKilled()) {
   process.exit(0);
 }
 writePidFile();
+logStartupBanner();
 startControlServer();
 bootCodex();

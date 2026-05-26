@@ -12,7 +12,7 @@ import {
 import { dirname } from "node:path";
 import { DaemonLifecycle } from "../daemon-lifecycle";
 import { StderrRingBuffer } from "../stderr-ring-buffer";
-import { checkOwnedFlagConflicts, resolveWorkspaceOverride, stripWorkspaceOverrideArgs } from "./claude";
+import { checkOwnedFlagConflicts, printLaunchSummary, resolveWorkspaceOverride, stripWorkspaceOverrideArgs } from "./claude";
 import { parseSlotArg, resolveInstanceContext } from "../instance-context";
 
 /**
@@ -157,6 +157,7 @@ export async function runCodex(args: string[]) {
     daemonEnv: context.env,
     log: (msg) => console.error(`${context.logPrefix} ${msg}`),
   });
+  printLaunchSummary(context, "Codex");
 
   // Ensure daemon is running
   if (context.usedLegacyPorts) {

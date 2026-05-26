@@ -14215,6 +14215,21 @@ function resolveDaemonPath() {
   }
   return fileURLToPath(new URL("./daemon.ts", import.meta.url));
 }
+function buildDaemonSpawnOptions(options) {
+  const platformName = options.platformName ?? platform2();
+  return {
+    cwd: options.cwd,
+    env: {
+      ...process.env,
+      ...options.env,
+      AGENTBRIDGE_CONTROL_PORT: String(options.controlPort),
+      AGENTBRIDGE_STATE_DIR: options.stateDirRoot
+    },
+    detached: true,
+    stdio: "ignore",
+    windowsHide: platformName === "win32"
+  };
+}
 
 class DaemonLifecycle {
   stateDir;
@@ -14356,17 +14371,12 @@ class DaemonLifecycle {
   launch() {
     this.stateDir.ensure();
     this.log(`Launching detached daemon on control port ${this.controlPort}`);
-    const daemonProc = spawn(process.execPath, ["run", DAEMON_PATH], {
+    const daemonProc = spawn(process.execPath, ["run", DAEMON_PATH], buildDaemonSpawnOptions({
       cwd: process.cwd(),
-      env: {
-        ...process.env,
-        ...this.daemonEnv,
-        AGENTBRIDGE_CONTROL_PORT: String(this.controlPort),
-        AGENTBRIDGE_STATE_DIR: this.stateDir.rootDir
-      },
-      detached: true,
-      stdio: "ignore"
-    });
+      env: this.daemonEnv ?? {},
+      stateDirRoot: this.stateDir.rootDir,
+      controlPort: this.controlPort
+    }));
     daemonProc.unref();
   }
   removeStalePidFile() {

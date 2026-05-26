@@ -739,6 +739,14 @@ function writePidFile() {
   daemonLifecycle.writePid();
 }
 
+function logStartupBanner() {
+  log("AgentBridge daemon terminal ready.");
+  log(`slot=${instanceContext.slot}`);
+  log(`control=http://127.0.0.1:${CONTROL_PORT}/healthz`);
+  log(`proxy=${codex.proxyUrl}`);
+  log(`app=${codex.appServerUrl}`);
+}
+
 function removePidFile() {
   daemonLifecycle.removePidFile();
 }
@@ -828,5 +836,6 @@ if (daemonLifecycle.wasKilled()) {
 }
 
 writePidFile();
+logStartupBanner();
 startControlServer();
 void bootCodex();

@@ -392,6 +392,11 @@ describe("E2E: CLI surface", () => {
       const result = await harness.runCli(["claude", "--resume"]);
 
       expect(result.code).toBe(0);
+      expect(result.stdout).toContain("[agentbridge:default] Claude terminal ready.");
+      expect(result.stdout).toContain(`[agentbridge:default] slot=default`);
+      expect(result.stdout).toContain(`[agentbridge:default] control=http://127.0.0.1:${harness.controlPort}/healthz`);
+      expect(result.stdout).toContain(`[agentbridge:default] proxy=ws://127.0.0.1:${harness.proxyPort}`);
+      expect(result.stdout).toContain(`[agentbridge:default] app=ws://127.0.0.1:${harness.appPort}`);
 
       const invocations = harness
         .readShimCalls("claude")
@@ -431,6 +436,11 @@ describe("E2E: CLI surface", () => {
       const result = await harness.runCli(["codex", "--model", "o3"]);
 
       expect(result.code).toBe(0);
+      expect(result.stdout).toContain("[agentbridge:default] Codex terminal ready.");
+      expect(result.stdout).toContain(`[agentbridge:default] slot=default`);
+      expect(result.stdout).toContain(`[agentbridge:default] control=http://127.0.0.1:${harness.controlPort}/healthz`);
+      expect(result.stdout).toContain(`[agentbridge:default] proxy=ws://127.0.0.1:${harness.proxyPort}`);
+      expect(result.stdout).toContain(`[agentbridge:default] app=ws://127.0.0.1:${harness.appPort}`);
       await harness.waitForHealth();
 
       expect(harness.readLaunches()).toHaveLength(1);

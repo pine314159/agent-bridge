@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from "no
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { StateDirResolver } from "../state-dir";
-import { DaemonLifecycle, isProcessAlive } from "../daemon-lifecycle";
+import { DaemonLifecycle, buildDaemonSpawnOptions, isProcessAlive } from "../daemon-lifecycle";
 
 describe("DaemonLifecycle", () => {
   let tempDir: string;
@@ -34,6 +34,32 @@ describe("DaemonLifecycle", () => {
     expect(lc.healthUrl).toBe("http://127.0.0.1:5555/healthz");
     expect(lc.readyUrl).toBe("http://127.0.0.1:5555/readyz");
     expect(lc.controlWsUrl).toBe("ws://127.0.0.1:5555/ws");
+  });
+
+  test("buildDaemonSpawnOptions hides detached console windows on Windows", () => {
+    const options = buildDaemonSpawnOptions({
+      cwd: tempDir,
+      env: { AGENTBRIDGE_SLOT: "alpha" },
+      stateDirRoot: tempDir,
+      controlPort: 5555,
+      platformName: "win32",
+    });
+
+    expect(options.detached).toBe(true);
+    expect(options.stdio).toBe("ignore");
+    expect(options.windowsHide).toBe(true);
+  });
+
+  test("buildDaemonSpawnOptions keeps non-Windows behavior unchanged", () => {
+    const options = buildDaemonSpawnOptions({
+      cwd: tempDir,
+      env: {},
+      stateDirRoot: tempDir,
+      controlPort: 5555,
+      platformName: "linux",
+    });
+
+    expect(options.windowsHide).toBe(false);
   });
 
   test("readPid returns null when no pid file", () => {

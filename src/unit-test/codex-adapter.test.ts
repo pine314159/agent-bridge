@@ -1,11 +1,24 @@
 import { describe, expect, test } from "bun:test";
 import { execSync } from "node:child_process";
 import { createServer, Socket, type AddressInfo, type Server } from "node:net";
-import { CodexAdapter } from "../codex-adapter";
+import { CodexAdapter, buildCodexAppServerSpawnOptions } from "../codex-adapter";
 
 function createAdapter() {
   return new CodexAdapter(4510, 4511) as any;
 }
+
+describe("CodexAdapter spawn options", () => {
+  test("hides app-server console windows on Windows", () => {
+    const options = buildCodexAppServerSpawnOptions("win32");
+    expect(options.stdio).toEqual(["pipe", "pipe", "pipe"]);
+    expect(options.windowsHide).toBe(true);
+  });
+
+  test("keeps app-server spawn visible semantics unchanged on non-Windows", () => {
+    const options = buildCodexAppServerSpawnOptions("linux");
+    expect(options.windowsHide).toBe(false);
+  });
+});
 
 describe("CodexAdapter app-server response handling", () => {
   test("forwards active mapped responses back to the current TUI id", () => {

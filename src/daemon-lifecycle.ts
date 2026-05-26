@@ -1,4 +1,4 @@
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, execFileSync, type SpawnOptions } from "node:child_process";
 import { existsSync, readFileSync, unlinkSync, writeFileSync, openSync, closeSync, constants } from "node:fs";
 import { platform } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -32,6 +32,28 @@ export interface DaemonLifecycleOptions {
   controlPort: number;
   daemonEnv?: NodeJS.ProcessEnv;
   log: (msg: string) => void;
+}
+
+export function buildDaemonSpawnOptions(options: {
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  stateDirRoot: string;
+  controlPort: number;
+  platformName?: NodeJS.Platform;
+}): SpawnOptions {
+  const platformName = options.platformName ?? platform();
+  return {
+    cwd: options.cwd,
+    env: {
+      ...process.env,
+      ...options.env,
+      AGENTBRIDGE_CONTROL_PORT: String(options.controlPort),
+      AGENTBRIDGE_STATE_DIR: options.stateDirRoot,
+    },
+    detached: true,
+    stdio: "ignore",
+    windowsHide: platformName === "win32",
+  };
 }
 
 /**
@@ -216,17 +238,16 @@ export class DaemonLifecycle {
     this.stateDir.ensure();
     this.log(`Launching detached daemon on control port ${this.controlPort}`);
 
-    const daemonProc = spawn(process.execPath, ["run", DAEMON_PATH], {
-      cwd: process.cwd(),
-      env: {
-        ...process.env,
-        ...this.daemonEnv,
-        AGENTBRIDGE_CONTROL_PORT: String(this.controlPort),
-        AGENTBRIDGE_STATE_DIR: this.stateDir.rootDir,
-      },
-      detached: true,
-      stdio: "ignore",
-    });
+    const daemonProc = spawn(
+      process.execPath,
+      ["run", DAEMON_PATH],
+      buildDaemonSpawnOptions({
+        cwd: process.cwd(),
+        env: this.daemonEnv ?? {},
+        stateDirRoot: this.stateDir.rootDir,
+        controlPort: this.controlPort,
+      }),
+    );
     daemonProc.unref();
   }
 

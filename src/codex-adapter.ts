@@ -9,7 +9,7 @@
  * disconnect), because TUI rapidly reconnects between bootstrap phases.
  */
 
-import { spawn, execSync, type ChildProcess } from "node:child_process";
+import { spawn, execSync, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { createInterface } from "node:readline";
 import { EventEmitter } from "node:events";
 import { appendFileSync } from "node:fs";
@@ -161,9 +161,11 @@ export class CodexAdapter extends EventEmitter {
     this.intentionalDisconnect = false;
     await this.checkPorts();
     this.log(`Spawning codex app-server on ${this.appServerUrl}`);
-    this.proc = spawn("codex", ["app-server", "--listen", this.appServerUrl], {
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    this.proc = spawn(
+      "codex",
+      ["app-server", "--listen", this.appServerUrl],
+      buildCodexAppServerSpawnOptions(),
+    );
 
     this.proc.on("error", (err) => this.emit("error", err));
     this.proc.on("exit", (code) => this.emit("exit", code));
@@ -1681,4 +1683,13 @@ export class CodexAdapter extends EventEmitter {
     process.stderr.write(line);
     try { appendFileSync(this.logFile, line); } catch {}
   }
+}
+
+export function buildCodexAppServerSpawnOptions(
+  platformName: NodeJS.Platform = process.platform,
+): SpawnOptions {
+  return {
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: platformName === "win32",
+  };
 }
