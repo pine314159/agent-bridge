@@ -59,7 +59,7 @@ Both must pass. If your change affects the local bridge flow, add manual reprodu
 - Explain the user-visible change and the reason for it.
 - Include validation results from `bun run typecheck` and `bun test src/`.
 - Link related issues when applicable.
-- Update `README.md` and `README.zh-CN.md` together when setup or usage changes.
+- Update `README.md` when setup or usage changes.
 
 ## Code Style
 
